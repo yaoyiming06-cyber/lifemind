@@ -7,7 +7,7 @@ LifeMind is a quiet, editorial workspace for turning learning material into revi
 ## Layout
 
 - A 76px desktop chrome holds the sidebar toggle, centered Dynamic Island and upload status.
-- The workflow sidebar and global island navigation coexist. The sidebar owns the intake, review, preview and settings sequence; the island owns global pages and the persistent navigation-text preference.
+- The workflow sidebar and global island navigation coexist. The sidebar owns only sections of the current page; the island owns global pages and the persistent navigation-text preference.
 - The main panel is a white, scrollable work surface with generous vertical rhythm and a maximum reading measure on wide screens.
 - Below 760px the sidebar becomes a modal drawer. Opening it traps focus; closing it restores focus to the toggle and removes the scrim.
 
@@ -47,5 +47,5 @@ LifeMind is a quiet, editorial workspace for turning learning material into revi
 - No horizontal overflow at 360px, 390px, tablet or desktop widths.
 - Primary controls remain visible and reachable in the viewport.
 - The old review capsule and right inspection panel stay removed.
-- Each global page owns its own sidebar item set; cross-page entries remain available as explicit shortcuts while page-specific functions are added later.
+- Sidebar entries are fixed by the user: intake has 上传内容 / 审理设置; review has 输入文本 / AI 审理 / Obsidian 预览; scan has 逻辑连接 / 扫描范围 / 扫描设置; settings has Vault / 模型与 API. Add no other sidebar entries or cross-page shortcuts.
 - Local processing and Vault writes remain behind explicit user actions.

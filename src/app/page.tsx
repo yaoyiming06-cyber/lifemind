@@ -70,38 +70,31 @@ const navItems = [
 ] as const;
 
 type NavLabel = "入库" | "审理" | "扫描" | "设置";
-type WorkflowSidebarAction = "upload" | "input" | "review" | "preview" | "settings" | "scan";
 type WorkflowSidebarItem = {
   id: string;
   label: string;
   icon: ComponentType<{ size?: number | string; strokeWidth?: number | string; className?: string; "aria-hidden"?: boolean | "true" | "false" }>;
-  action: WorkflowSidebarAction;
+  tab: string;
 };
 
 const workflowItemsByPage: Record<NavLabel, readonly WorkflowSidebarItem[]> = {
   入库: [
-    { id: "upload", label: "上传内容", icon: FileInput, action: "upload" },
-    { id: "review", label: "AI 审理", icon: WandSparkles, action: "review" },
-    { id: "preview", label: "Obsidian 预览", icon: NotebookTabs, action: "preview" },
-    { id: "settings", label: "设置", icon: Settings2, action: "settings" },
+    { id: "upload", label: "上传内容", icon: FileInput, tab: "上传内容" },
+    { id: "review-settings", label: "审理设置", icon: Settings2, tab: "审理设置" },
   ],
   审理: [
-    { id: "input", label: "输入文本", icon: FileText, action: "input" },
-    { id: "review", label: "AI 审理", icon: WandSparkles, action: "review" },
-    { id: "preview", label: "Obsidian 预览", icon: NotebookTabs, action: "preview" },
-    { id: "intake", label: "返回入库", icon: FileInput, action: "upload" },
+    { id: "input", label: "输入文本", icon: FileText, tab: "输入文本" },
+    { id: "review", label: "AI 审理", icon: WandSparkles, tab: "AI 结果" },
+    { id: "preview", label: "Obsidian 预览", icon: NotebookTabs, tab: "Obsidian 预览" },
   ],
   扫描: [
-    { id: "logic", label: "逻辑连接", icon: ScanLine, action: "scan" },
-    { id: "range", label: "扫描范围", icon: GitBranch, action: "scan" },
-    { id: "settings", label: "设置", icon: Settings2, action: "settings" },
-    { id: "intake", label: "返回入库", icon: FileInput, action: "upload" },
+    { id: "logic", label: "逻辑连接", icon: ScanLine, tab: "逻辑连接" },
+    { id: "range", label: "扫描范围", icon: GitBranch, tab: "扫描范围" },
+    { id: "scan-settings", label: "扫描设置", icon: Settings2, tab: "扫描设置" },
   ],
   设置: [
-    { id: "vault", label: "Vault", icon: Database, action: "settings" },
-    { id: "model", label: "模型与 API", icon: KeyRound, action: "settings" },
-    { id: "review", label: "AI 审理", icon: WandSparkles, action: "review" },
-    { id: "intake", label: "返回入库", icon: FileInput, action: "upload" },
+    { id: "vault", label: "Vault", icon: Database, tab: "Vault" },
+    { id: "model", label: "模型与 API", icon: KeyRound, tab: "模型与 API" },
   ],
 };
 
@@ -515,6 +508,12 @@ export default function Home() {
     }
     if (label === "审理") {
       setActiveTab("AI 结果");
+    }
+    if (label === "扫描") {
+      setActiveTab("逻辑连接");
+    }
+    if (label === "设置") {
+      setActiveTab("Vault");
     }
   }
 
@@ -1046,7 +1045,7 @@ export default function Home() {
     if (!vaultPath.trim()) {
       setTransactionState("failed");
       setTransactionMessage("请先在设置页填写真实 Obsidian Vault 路径。");
-      setActiveNav("设置");
+      handleNavChange("设置");
       return;
     }
 
@@ -1055,14 +1054,14 @@ export default function Home() {
     if (!inspection.canWrite) {
       setTransactionState("failed");
       setTransactionMessage(inspection.message);
-      setActiveNav("设置");
+      handleNavChange("设置");
       return;
     }
 
     if (!inspection.hasObsidianConfig) {
       setTransactionState("failed");
       setTransactionMessage("未发现 .obsidian 配置目录，为避免误写入，已停止确认。");
-      setActiveNav("设置");
+      handleNavChange("设置");
       return;
     }
 
@@ -1147,7 +1146,7 @@ export default function Home() {
     if (!vaultPath.trim()) {
       setTransactionState("failed");
       setTransactionMessage("缺少真实 Obsidian Vault 路径，无法撤销已确认批次。");
-      setActiveNav("设置");
+      handleNavChange("设置");
       return;
     }
 
@@ -1182,7 +1181,7 @@ export default function Home() {
     if (!vaultPath.trim()) {
       setTransactionState("failed");
       setTransactionMessage("缺少真实 Obsidian Vault 路径，无法撤销历史批次。");
-      setActiveNav("设置");
+      handleNavChange("设置");
       return;
     }
 
@@ -1221,7 +1220,7 @@ export default function Home() {
     if (!vaultPath.trim()) {
       setLogicLinkRunState("failed");
       setLogicLinkMessage("请先在设置页填写真实 Obsidian Vault 路径。");
-      setActiveNav("设置");
+      handleNavChange("设置");
       return;
     }
 
@@ -1413,7 +1412,7 @@ export default function Home() {
       });
       setLogicLinkPreviewState("opened");
       setLogicLinkMessage("预览已打开，确认写入后会删除本次临时预览文件。");
-      setActiveNav("扫描");
+      handleNavChange("扫描");
     } catch (error) {
       setLogicLinkPreviewState("failed");
       setLogicLinkMessage(error instanceof Error ? error.message : String(error));
@@ -1432,7 +1431,7 @@ export default function Home() {
     if (!vaultPath.trim()) {
       setLogicLinkRunState("failed");
       setLogicLinkMessage("请先在设置页填写真实 Obsidian Vault 路径。");
-      setActiveNav("设置");
+      handleNavChange("设置");
       return;
     }
 
@@ -1619,45 +1618,13 @@ export default function Home() {
   }
 
   function selectWorkflowItem(item: WorkflowSidebarItem) {
-    if (item.action === "settings") {
-      handleNavChange("设置");
-    } else if (item.action === "scan") {
-      handleNavChange("扫描");
-    } else if (item.action === "upload") {
-      handleNavChange("入库");
-      setActiveTab("上传内容");
-    } else if (item.action === "review") {
-      handleNavChange("审理");
-      setActiveTab("AI 结果");
-    } else if (item.action === "input") {
-      handleNavChange("审理");
-      setActiveTab("输入文本");
-    } else {
-      handleNavChange(reviewBatch ? "审理" : "入库");
-      setActiveTab("Obsidian 预览");
-    }
+    setActiveTab(item.tab);
     if (compactViewport) closeSidebar();
   }
 
-  const workflowPage = activeNav === "设置" ? "设置" : activeNav === "扫描" ? "" : activeTab === "AI 结果" ? "AI 审理" : activeTab;
-  const workspaceTitle = activeNav === "扫描" ? "逻辑连接" : activeNav === "设置" ? "设置" : workflowPage;
+  const workspaceTitle = activeTab === "AI 结果" ? "AI 审理" : activeTab;
   const workflowItems = workflowItemsByPage[activeNav];
-  const activeSidebarId =
-    activeNav === "入库"
-      ? activeTab === "AI 结果"
-        ? "review"
-        : activeTab === "Obsidian 预览"
-          ? "preview"
-          : "upload"
-      : activeNav === "审理"
-        ? activeTab === "输入文本"
-          ? "input"
-          : activeTab === "Obsidian 预览"
-          ? "preview"
-          : "review"
-        : activeNav === "扫描"
-          ? "logic"
-          : "vault";
+  const activeSidebarId = workflowItems.find((item) => item.tab === activeTab)?.id;
 
   return (
     <>
@@ -1732,7 +1699,7 @@ export default function Home() {
           aria-label="工作流程侧栏"
           inert={compactViewport && !sidebarOpen ? true : undefined}
         >
-          <button type="button" className="workspace-brand" aria-label="LifeMind，上传内容" onClick={() => selectWorkflowItem(workflowItemsByPage.入库[0])}>
+          <button type="button" className="workspace-brand" aria-label="LifeMind，上传内容" onClick={() => { handleNavChange("入库"); if (compactViewport) closeSidebar(); }}>
             <LifemindMark />
             <span className="brand-name" lang="en">LifeMind</span>
           </button>
@@ -1882,10 +1849,6 @@ export default function Home() {
                     </div>
                   </details>
                   <div className="intake-controls">
-                    <div className="stack-hint-field">
-                      <label htmlFor="stack-hint">技术栈提示<span>可选</span></label>
-                      <input id="stack-hint" value={stackHint} onChange={(event) => setStackHint(event.target.value)} placeholder="例如 Java / Python / 数据库" aria-label="技术栈提示" disabled={reviewRunState === "reviewing"} />
-                    </div>
                     <input ref={fileInputRef} className="hidden-file-input" type="file" multiple onChange={handleFileInputChange} />
                     <button type="button" className="secondary-action" disabled={reviewRunState === "reviewing"} onClick={() => void handleSelectFiles()}>
                       <FileInput size={16} />选取文件
@@ -1906,13 +1869,22 @@ export default function Home() {
               </motion.div>
             )}
 
-            {activeNav === "入库" && activeTab === "AI 结果" && (
-              <EmptyWorkspace
-                key="empty-result"
-                icon={<WandSparkles size={28} />}
-                title="等待 AI 审理结果"
-                text="上传内容并完成提取后，这里会显示纠错、分类、关系和待写入笔记。"
-              />
+            {activeNav === "入库" && activeTab === "审理设置" && (
+              <motion.div key="review-settings" className="content-card settings-list" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+                <article className="setting-row setting-row-input">
+                  <GitBranch size={19} />
+                  <div>
+                    <h3>技术栈提示</h3>
+                    <p>可选。帮助审理识别学习材料所属的技术栈，应用于本次上传的文本和文件。</p>
+                    <input id="stack-hint" value={stackHint} onChange={(event) => setStackHint(event.target.value)} placeholder="例如 Java / Python / 数据库" aria-label="技术栈提示" disabled={reviewRunState === "reviewing"} />
+                  </div>
+                </article>
+                <article className="setting-row">
+                  <WandSparkles size={19} />
+                  <div><h3>质量复审</h3><p>初稿生成后再复审一次，检查内容覆盖、公式和笔记结构。</p></div>
+                  <span className="setting-state">两轮审理</span>
+                </article>
+              </motion.div>
             )}
 
             {activeNav === "审理" && activeTab === "输入文本" && (
@@ -1969,15 +1941,6 @@ export default function Home() {
                 icon={<WandSparkles size={28} />}
                 title="等待审理结果"
                 text="生成批次后会显示纠错、分类路径和关系。"
-              />
-            )}
-
-            {activeNav === "入库" && activeTab === "Obsidian 预览" && (
-              <EmptyWorkspace
-                key="empty-preview"
-                icon={<NotebookTabs size={28} />}
-                title="等待 Obsidian 预览"
-                text="审理完成后会生成可检查的 Markdown 预览，确认前不会写入真实 Vault。"
               />
             )}
 
@@ -2074,9 +2037,10 @@ export default function Home() {
               />
             )}
 
-            {activeNav === "扫描" && (
+            {activeNav === "扫描" && activeTab !== "扫描设置" && (
               <LogicLinkUpdateWorkspace
                 key="logic-link-update"
+                view={activeTab === "扫描范围" ? "range" : "logic"}
                 draft={logicLinkDraft}
                 rangePreset={logicLinkRangePreset}
                 runState={logicLinkRunState}
@@ -2084,15 +2048,35 @@ export default function Home() {
                 previewState={logicLinkPreviewState}
                 otherPreviewState={previewState}
                 onRangePresetChange={handleLogicLinkRangePresetChange}
-                onGenerate={() => void generateLogicLinkDraft()}
+                onGenerate={() => { setActiveTab("逻辑连接"); void generateLogicLinkDraft(); }}
                 onOpenPreview={() => void openLogicLinkPreviewInObsidian()}
                 onConfirm={() => void confirmLogicLinkUpdates()}
                 onDiscard={() => void discardLogicLinkDraft()}
               />
             )}
+            {activeNav === "扫描" && activeTab === "扫描设置" && (
+              <motion.div key="scan-settings" className="content-card settings-list" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+                <article className="setting-row">
+                  <Database size={19} />
+                  <div><h3>扫描 Vault</h3><p>{vaultPath.trim() || "尚未配置 Vault。"}</p></div>
+                  <button type="button" className="setting-action" onClick={() => handleNavChange("设置")}>配置 Vault</button>
+                </article>
+                <article className="setting-row">
+                  <WandSparkles size={19} />
+                  <div><h3>关系复审模型</h3><p>{reviewEngineLabel}。扫描与 AI 审理共用模型和 API 配置。</p></div>
+                  <button type="button" className="setting-action" onClick={() => { handleNavChange("设置"); setActiveTab("模型与 API"); }}>配置模型与 API</button>
+                </article>
+                <article className="setting-row">
+                  <GitBranch size={19} />
+                  <div><h3>模型失败处理</h3><p>{reviewProvider === "local" ? "使用本地时间排序脚本生成连接候选。" : fallbackToLocal ? "模型复审失败时保留本地时间排序候选。" : "模型复审失败时停止生成并提示错误。"}</p></div>
+                  <span className="setting-state">{reviewProvider === "local" ? "本地" : fallbackToLocal ? "本地 fallback" : "停止生成"}</span>
+                </article>
+              </motion.div>
+            )}
             {activeNav === "设置" && (
               <SettingsWorkspace
                 key="settings"
+                section={activeTab === "模型与 API" ? "model" : "vault"}
                 vaultPath={vaultPath}
                 vaultCheckState={vaultCheckState}
                 vaultInspection={vaultInspection}
@@ -2662,6 +2646,7 @@ function EmptyWorkspace({
 }
 
 function LogicLinkUpdateWorkspace({
+  view,
   draft,
   rangePreset,
   runState,
@@ -2674,6 +2659,7 @@ function LogicLinkUpdateWorkspace({
   onConfirm,
   onDiscard,
 }: {
+  view: "logic" | "range";
   draft: LogicLinkUpdateDraft | null;
   rangePreset: LogicLinkRangePreset;
   runState: LogicLinkRunState;
@@ -2697,11 +2683,12 @@ function LogicLinkUpdateWorkspace({
   return (
     <motion.div
       className="content-card scan-workspace logic-link-workspace"
+      data-view={view}
       initial={{ opacity: 0, y: 14 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -10 }}
     >
-      <section className="scan-queue logic-link-control-panel" aria-label="逻辑连接更新时间范围">
+      {view === "range" && <section className="scan-queue logic-link-control-panel" aria-label="逻辑连接更新时间范围">
         <div className="scan-section-head">
           <span>更新时间范围</span>
           <strong>{draft?.rangeLabel ?? "未扫描"}</strong>
@@ -2712,6 +2699,7 @@ function LogicLinkUpdateWorkspace({
               type="button"
               className={rangePreset === option.value ? "logic-range-active" : ""}
               disabled={isBusy}
+              aria-pressed={rangePreset === option.value}
               key={option.value}
               onClick={() => onRangePresetChange(option.value)}
             >
@@ -2731,9 +2719,9 @@ function LogicLinkUpdateWorkspace({
           <ScanLine size={16} />
           {isBusy ? "处理中" : "生成逻辑连接建议"}
         </button>
-      </section>
+      </section>}
 
-      <section className="scan-review-main logic-link-main" aria-label="逻辑连接更新主面板">
+      {view === "logic" && <section className="scan-review-main logic-link-main" aria-label="逻辑连接更新主面板">
         <div className="scan-review-hero">
           <span>后续枝节</span>
           <h3>{draft ? "本次逻辑连接草稿" : "等待生成关系建议"}</h3>
@@ -2743,6 +2731,14 @@ function LogicLinkUpdateWorkspace({
               : "系统会先按文件时间找出新增或近期修改的笔记，再由模型复审是否真的构成父子枝节关系。"}
           </p>
         </div>
+
+        <div className="scan-diff-panel logic-link-status-card" data-state={runState}>
+          <div><span>处理状态</span><strong>{logicLinkRunStateLabel(runState)}</strong></div>
+          <p>{message || "在扫描范围中选择需要检查的笔记，再生成关系建议。确认前不会写入真实 Vault。"}</p>
+        </div>
+        <button type="button" className="primary-action" disabled={isBusy} onClick={onGenerate}>
+          <ScanLine size={16} />{isBusy ? "处理中" : "生成逻辑连接建议"}
+        </button>
 
         <div className="scan-review-grid">
           <div>
@@ -2804,7 +2800,7 @@ function LogicLinkUpdateWorkspace({
             确认写入
           </button>
         </div>
-      </section>
+      </section>}
     </motion.div>
   );
 }
@@ -2849,6 +2845,7 @@ function logicLinkPreviewStateLabel(state: PreviewState) {
 }
 
 function SettingsWorkspace({
+  section,
   vaultPath,
   vaultCheckState,
   vaultInspection,
@@ -2871,6 +2868,7 @@ function SettingsWorkspace({
   onSaveModelApiKey,
   onTestModelApiConnection,
 }: {
+  section: "vault" | "model";
   vaultPath: string;
   vaultCheckState: VaultCheckState;
   vaultInspection: VaultInspection | null;
@@ -2898,10 +2896,12 @@ function SettingsWorkspace({
   return (
     <motion.div
       className="content-card settings-list"
+      data-section={section}
       initial={{ opacity: 0, y: 14 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -10 }}
     >
+      {section === "vault" && <>
       <article className="setting-row setting-row-input">
         <Database size={19} />
         <div>
@@ -2948,7 +2948,8 @@ function SettingsWorkspace({
           <span className="setting-state">{(state as string | undefined) ?? "后续"}</span>
         </article>
       ))}
-      <article className="setting-row setting-row-input">
+      </>}
+      {section === "model" && <article className="setting-row setting-row-input">
         <KeyRound size={19} />
         <div>
           <h3>审理引擎</h3>
@@ -3037,7 +3038,7 @@ function SettingsWorkspace({
                   ? "异常"
                   : "待补全"}
         </span>
-      </article>
+      </article>}
     </motion.div>
   );
 }

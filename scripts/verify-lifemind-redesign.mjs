@@ -167,12 +167,15 @@ try {
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto(baseUrl, { waitUntil: "networkidle" });
   await checkIslandInteractions(page);
-  await sidebarClick(page, "AI 审理", "审理");
+  await sidebarClick(page, "审理设置", "入库");
+  await requireVisible(page.getByRole("textbox", { name: "技术栈提示" }), "intake review settings must remain reachable");
+  await selectGlobalPage(page, "审理");
   await requireVisible(page.getByText("等待审理结果", { exact: true }), "AI review should have an empty state");
-  await sidebarClick(page, "Obsidian 预览", "入库");
+  await sidebarClick(page, "Obsidian 预览", "审理");
   await requireVisible(page.getByText("等待 Obsidian 预览", { exact: true }).first(), "preview should have an empty state");
-  await sidebarClick(page, "设置", "设置", "Vault");
+  await selectGlobalPage(page, "设置");
   await requireVisible(page.getByRole("textbox", { name: "真实 Obsidian Vault 路径" }), "settings must preserve vault configuration");
+  await sidebarClick(page, "模型与 API", "设置");
   await requireVisible(page.getByRole("button", { name: "测试 API 连接", exact: true }), "settings must preserve API test");
   await page.getByRole("button", { name: "测试 API 连接", exact: true }).click();
   await requireVisible(page.getByText(/请先.*API Key|API Key.*为空|请填写.*API Key/), "missing API key should give feedback");
@@ -220,7 +223,7 @@ try {
   await confirm.click();
   await requireVisible(page.getByRole("textbox", { name: "真实 Obsidian Vault 路径" }), "confirmation without vault must send user to settings");
   await page.setViewportSize({ width: 1440, height: 960 });
-  await sidebarClick(page, "AI 审理", "审理");
+  await selectGlobalPage(page, "审理");
   await page.getByRole("button", { name: "删除本批次", exact: true }).click();
   await requireVisible(page.getByRole("button", { name: "开始审理", exact: true }), "draft deletion should return to intake");
   assert.equal(await page.getByRole("button", { name: "整批确认", exact: true }).count(), 0, "deleted batch should no longer be confirmable");

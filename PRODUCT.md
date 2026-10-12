@@ -25,7 +25,7 @@ The existing application uses React and TypeScript with Vite, packaged for macOS
 
 ## Brand Commitments
 
-The user confirmed an original multicolor line-based logo; a white workspace; a black Dynamic Island navigation with hover/focus label expansion and a click-open menu; a coexisting left workflow sidebar; Maghfirea for English and Noto Serif SC for Chinese. The old brand capsule and right inspection/operation panel are removed. The sidebar contains upload, AI review, Obsidian preview and settings, without an account block.
+The user confirmed an original multicolor line-based logo; a white workspace; a black Dynamic Island navigation with hover/focus label expansion and a click-open menu; a coexisting left workflow sidebar; Maghfirea for English and Noto Serif SC for Chinese. The old brand capsule and right inspection/operation panel are removed. Each page has only its prescribed sidebar sections: intake — 上传内容、审理设置; review — 输入文本、AI 审理、Obsidian 预览; scan — 逻辑连接、扫描范围、扫描设置; settings — Vault、模型与 API. No additional sidebar entries.
 
 ## Evidence on Hand
 
