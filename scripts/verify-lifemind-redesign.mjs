@@ -167,8 +167,9 @@ try {
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto(baseUrl, { waitUntil: "networkidle" });
   await checkIslandInteractions(page);
+  await requireVisible(page.getByRole("textbox", { name: "技术栈提示" }), "technical stack hint must stay in upload controls");
   await sidebarClick(page, "审理设置", "入库");
-  await requireVisible(page.getByRole("textbox", { name: "技术栈提示" }), "intake review settings must remain reachable");
+  await requireVisible(page.getByRole("heading", { name: "质量复审", exact: true }), "intake review settings must remain reachable");
   await selectGlobalPage(page, "审理");
   await requireVisible(page.getByText("等待审理结果", { exact: true }), "AI review should have an empty state");
   await sidebarClick(page, "Obsidian 预览", "审理");

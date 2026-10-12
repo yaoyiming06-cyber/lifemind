@@ -1849,6 +1849,10 @@ export default function Home() {
                     </div>
                   </details>
                   <div className="intake-controls">
+                    <div className="stack-hint-field">
+                      <label htmlFor="stack-hint">技术栈提示<span>可选</span></label>
+                      <input id="stack-hint" value={stackHint} onChange={(event) => setStackHint(event.target.value)} placeholder="例如 Java / Python / 数据库" aria-label="技术栈提示" disabled={reviewRunState === "reviewing"} />
+                    </div>
                     <input ref={fileInputRef} className="hidden-file-input" type="file" multiple onChange={handleFileInputChange} />
                     <button type="button" className="secondary-action" disabled={reviewRunState === "reviewing"} onClick={() => void handleSelectFiles()}>
                       <FileInput size={16} />选取文件
@@ -1871,14 +1875,6 @@ export default function Home() {
 
             {activeNav === "入库" && activeTab === "审理设置" && (
               <motion.div key="review-settings" className="content-card settings-list" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-                <article className="setting-row setting-row-input">
-                  <GitBranch size={19} />
-                  <div>
-                    <h3>技术栈提示</h3>
-                    <p>可选。帮助审理识别学习材料所属的技术栈，应用于本次上传的文本和文件。</p>
-                    <input id="stack-hint" value={stackHint} onChange={(event) => setStackHint(event.target.value)} placeholder="例如 Java / Python / 数据库" aria-label="技术栈提示" disabled={reviewRunState === "reviewing"} />
-                  </div>
-                </article>
                 <article className="setting-row">
                   <WandSparkles size={19} />
                   <div><h3>质量复审</h3><p>初稿生成后再复审一次，检查内容覆盖、公式和笔记结构。</p></div>
