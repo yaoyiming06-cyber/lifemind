@@ -603,9 +603,9 @@ fn extract_text_file_from_path(path: String) -> Result<ExtractedContent, String>
     }
 
     let bytes = fs::read(&path).map_err(|error| format!("无法读取文件：{error}"))?;
-    let content = String::from_utf8_lossy(&bytes).trim().to_string();
+    let content = String::from_utf8_lossy(&bytes).into_owned();
 
-    if content.is_empty() {
+    if content.trim().is_empty() {
         return Err(format!("{file_name} 未读取到可审理文本。"));
     }
 
@@ -6931,6 +6931,29 @@ mod tests {
         println!(
             "诊断 OCR 识别到 {line_count} 行，并生成 {image_count} 张图；正式审理链路不会调用 OCR。"
         );
+    }
+
+    #[test]
+    fn path_based_text_extraction_preserves_original_whitespace() {
+        let root = test_root("path-text-original");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("original.md");
+        let original = "  # 原文\r\n\r\n    保留缩进 😀\n最后一行\n  ";
+        fs::write(&path, original).unwrap();
+        let result = extract_text_file_from_path(path.to_string_lossy().to_string());
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.unwrap().content, original);
+    }
+
+    #[test]
+    fn path_based_text_extraction_rejects_whitespace_only_files() {
+        let root = test_root("path-text-empty");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("empty.txt");
+        fs::write(&path, " \t\r\n ").unwrap();
+        let result = extract_text_file_from_path(path.to_string_lossy().to_string());
+        fs::remove_dir_all(root).unwrap();
+        assert!(result.is_err());
     }
 
     #[test]

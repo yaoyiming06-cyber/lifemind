@@ -9,6 +9,7 @@ import CheckCircle2 from "lucide-react/dist/esm/icons/check-circle-2.mjs";
 import Database from "lucide-react/dist/esm/icons/database.mjs";
 import ExternalLink from "lucide-react/dist/esm/icons/external-link.mjs";
 import FileInput from "lucide-react/dist/esm/icons/file-input.mjs";
+import FileText from "lucide-react/dist/esm/icons/file-text.mjs";
 import GitBranch from "lucide-react/dist/esm/icons/git-branch.mjs";
 import KeyRound from "lucide-react/dist/esm/icons/key-round.mjs";
 import Link2 from "lucide-react/dist/esm/icons/link-2.mjs";
@@ -24,6 +25,7 @@ import X from "lucide-react/dist/esm/icons/x.mjs";
 import { IslandNavigation } from "@/components/ui/island-navigation";
 import { LifemindMark } from "@/components/lifemind-mark";
 import { StartupAnimation } from "@/components/startup-animation";
+import { InputSourceReader } from "@/components/input-source-reader";
 import { motion, AnimatePresence, useReducedMotion } from "@/lib/simple-motion";
 import {
   buildBatchPreviewRoot,
@@ -68,7 +70,7 @@ const navItems = [
 ] as const;
 
 type NavLabel = "入库" | "审理" | "扫描" | "设置";
-type WorkflowSidebarAction = "upload" | "review" | "preview" | "settings" | "scan";
+type WorkflowSidebarAction = "upload" | "input" | "review" | "preview" | "settings" | "scan";
 type WorkflowSidebarItem = {
   id: string;
   label: string;
@@ -84,7 +86,7 @@ const workflowItemsByPage: Record<NavLabel, readonly WorkflowSidebarItem[]> = {
     { id: "settings", label: "设置", icon: Settings2, action: "settings" },
   ],
   审理: [
-    { id: "batch", label: "当前批次", icon: Database, action: "review" },
+    { id: "input", label: "输入文本", icon: FileText, action: "input" },
     { id: "review", label: "AI 审理", icon: WandSparkles, action: "review" },
     { id: "preview", label: "Obsidian 预览", icon: NotebookTabs, action: "preview" },
     { id: "intake", label: "返回入库", icon: FileInput, action: "upload" },
@@ -253,6 +255,7 @@ export default function Home() {
   const [stackHint, setStackHint] = useState("");
   const [intakeError, setIntakeError] = useState("");
   const [reviewBatch, setReviewBatch] = useState<ReviewBatch | null>(null);
+  const [reviewInputSources, setReviewInputSources] = useState<IntakeSource[]>([]);
   const [previewFiles, setPreviewFiles] = useState<PreviewFile[]>([]);
   const [writePlan, setWritePlan] = useState<VaultWritePlan | null>(null);
   const [batchHistory, setBatchHistory] = useState<BatchManifestSummary[]>([]);
@@ -306,6 +309,7 @@ export default function Home() {
   const [logicLinkLastManifest, setLogicLinkLastManifest] = useState<BatchManifest | null>(null);
   const prefersReducedMotion = useReducedMotion() ?? false;
   const batchSources = reviewBatch?.sources ?? [];
+  const inputSources = reviewBatch ? reviewInputSources.length > 0 ? reviewInputSources : batchSources : [];
   const batchNotes = reviewBatch?.notes ?? [];
   const batchCorrections = reviewBatch?.corrections ?? [];
   const batchRelations = reviewBatch?.relations ?? [];
@@ -798,6 +802,7 @@ export default function Home() {
       const nextBatch = result.batch;
 
       setReviewBatch(nextBatch);
+      setReviewInputSources(readableSources);
       setReviewUsage(result.usage);
       setPreviewFiles(buildPreviewFiles(nextBatch));
       setBatchStatus("draft");
@@ -861,9 +866,9 @@ export default function Home() {
   }
 
   async function handleStartReview() {
-    const content = pasteDraft.trim();
+    const content = pasteDraft;
 
-    if (!content && pendingFileItems.length === 0) {
+    if (!content.trim() && pendingFileItems.length === 0) {
       setIntakeError("请先粘贴学习材料，或上传一个待审理文件。");
       return;
     }
@@ -875,7 +880,7 @@ export default function Home() {
     setReviewEngineMessage("正在解析待审理输入...");
     await waitForNextPaint();
 
-    const textSources: IntakeSource[] = content
+    const textSources: IntakeSource[] = content.trim()
       ? [
           {
             id: "pasted-1",
@@ -1112,6 +1117,7 @@ export default function Home() {
       previewRequestRef.current += 1;
       setBatchStatus("draft");
       setReviewBatch(null);
+      setReviewInputSources([]);
       setReviewUsage(null);
       setPreviewFiles([]);
       setWritePlan(null);
@@ -1623,6 +1629,9 @@ export default function Home() {
     } else if (item.action === "review") {
       handleNavChange("审理");
       setActiveTab("AI 结果");
+    } else if (item.action === "input") {
+      handleNavChange("审理");
+      setActiveTab("输入文本");
     } else {
       handleNavChange(reviewBatch ? "审理" : "入库");
       setActiveTab("Obsidian 预览");
@@ -1641,7 +1650,9 @@ export default function Home() {
           ? "preview"
           : "upload"
       : activeNav === "审理"
-        ? activeTab === "Obsidian 预览"
+        ? activeTab === "输入文本"
+          ? "input"
+          : activeTab === "Obsidian 预览"
           ? "preview"
           : "review"
         : activeNav === "扫描"
@@ -1759,8 +1770,13 @@ export default function Home() {
             </div>
             {(activeNav === "入库" || activeNav === "审理") && (
               <div className="panel-actions">
-                <span className="workspace-count">{activeNav === "入库" ? `${pendingInputCount} 条待审理` : `${batchNotes.length} 篇笔记`}</span>
-                {activeNav === "审理" && (
+                <span className="workspace-count">{activeNav === "入库" ? `${pendingInputCount} 条待审理` : activeTab === "输入文本" ? `${inputSources.length} 份材料` : `${batchNotes.length} 篇笔记`}</span>
+                {activeNav === "审理" && activeTab === "输入文本" && (
+                  <button type="button" className="preview-open-button" onClick={() => setActiveTab("AI 结果")}>
+                    <WandSparkles size={15} aria-hidden="true" />查看审理结果
+                  </button>
+                )}
+                {activeNav === "审理" && activeTab !== "输入文本" && (
                   <button
                     type="button"
                     className="preview-open-button"
@@ -1899,39 +1915,8 @@ export default function Home() {
               />
             )}
 
-            {activeNav === "审理" && activeTab === "上传内容" && (
-              <>
-                {reviewBatch ? (
-                  <motion.div
-                    key="review-input"
-                    className="content-card uploaded-case-grid"
-                    initial={{ opacity: 0, y: 14 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -10 }}
-                  >
-                    {batchSources.map((item, index) => (
-                      <article className="uploaded-case-card" key={item.id}>
-                        <div className="case-head">
-                          <span>{String(index + 1).padStart(2, "0")}</span>
-                          <strong>{item.title}</strong>
-                        </div>
-                        <div className="case-meta">
-                          <span>{sourceTypeLabel(item.type)}</span>
-                          <span>{item.stackHint || "未填写技术栈"}</span>
-                        </div>
-                        <pre>{item.content}</pre>
-                      </article>
-                    ))}
-                  </motion.div>
-                ) : (
-                  <EmptyWorkspace
-                    key="empty-review-input"
-                    icon={<FileInput size={28} />}
-                    title="还没有审理批次"
-                    text="先在入库页上传或粘贴学习材料。"
-                  />
-                )}
-              </>
+            {activeNav === "审理" && activeTab === "输入文本" && (
+              <InputSourceReader key={reviewBatch?.id ?? "empty-input"} sources={inputSources} onReturnToIntake={() => handleNavChange("入库")} />
             )}
 
             {activeNav === "审理" && activeTab === "AI 结果" && reviewBatch && (
@@ -2132,7 +2117,7 @@ export default function Home() {
               />
             )}
           </AnimatePresence>
-          {activeNav === "审理" && (
+          {activeNav === "审理" && activeTab !== "输入文本" && (
             <section className="review-details" aria-label="审理与写入">
               <section className="batch-state-card" data-state={batchStatus}>
                 <span>当前批次</span>

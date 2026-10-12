@@ -75,6 +75,8 @@ assert(page.includes("buildVaultWriteFiles"), "confirmed batches should use fina
 assert(page.includes("buildVaultMoveFiles"), "confirmed batches should include planned existing-note moves");
 assert(page.includes("buildBatchPreviewRoot"), "Obsidian previews should use a batch-isolated preview root");
 assert(page.includes("reviewBatch"), "review workspace should render the current batch state");
+assert(page.includes('label: "输入文本"'), "review sidebar should expose the original input instead of a duplicate result entry");
+assert(page.includes('activeTab === "输入文本"'), "reviewed input should have a dedicated reachable workspace");
 assert(!page.includes('"逻辑结构"'), "review flow should not expose the abandoned logic structure calibration tab");
 assert(!page.includes("LogicStructureWorkspace"), "review flow should not render the abandoned logic structure calibration workspace");
 assert(!page.includes("applyLogicParentSelection"), "review flow should not keep abandoned manual parent-selection logic");
