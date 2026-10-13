@@ -41,7 +41,8 @@ assert(
   "empty review submissions should clear the loading state instead of leaving the overlay stuck",
 );
 assert(page.includes("runReviewSkill"), "review data should be generated through the skill runner pipeline");
-assert(page.includes("qualityPasses: 2"), "normal review should trade extra model time for a second quality pass");
+assert(page.includes("settings: settingsSnapshot") && page.includes("normalizeReviewSettings(reviewSettings)"), "review should capture the selected settings when a batch starts");
+assert(page.includes("<ReviewSettingsPanel"), "intake should expose the five review settings");
 assert(page.includes("testReviewSkillConnection"), "settings should expose a protocol-validated API connection test");
 assert(page.includes("fallbackToLocal"), "settings should expose a fallback-to-local toggle for model debugging");
 assert(page.includes('reviewRunState === "reviewing"') && page.includes('logicLinkRunState === "reviewing"'), "slow review states should render a full-screen loading surface");

@@ -25,6 +25,7 @@ import {
 import { formatKnowledgeMarkdown, normalizeFormulaExpression } from "./lifemind-presentation";
 import { effectiveSourceCharacterCount } from "./lifemind-source-structure";
 import { orderAnalysisSections } from "./lifemind-section-order";
+import { normalizeReviewSettings, type ReviewSettings } from "./lifemind-review-settings";
 
 export {
   REVIEW_ANALYSIS_PROTOCOL_VERSION,
@@ -143,6 +144,7 @@ export type GeneratedNote = {
   path: string;
   status: "新建笔记" | "合并到旧笔记";
   markdown: string;
+  signature?: string;
   existingVaultPath?: string;
   vaultFolderPath?: string;
 };
@@ -200,6 +202,7 @@ export type VaultMoveFile = {
 };
 
 type CreateReviewBatchOptions = {
+  settings?: ReviewSettings;
   now?: Date;
   vaultContext?: VaultKnowledgeContext | null;
   externalReferenceTitles?: string[];
@@ -574,6 +577,7 @@ export function createReviewBatchFromAnalysisPlan(
   const normalizedSources = sources.map(normalizeSource);
   const vaultIndex = buildVaultKnowledgeIndex(options.vaultContext);
   const validationOptions: ReviewAnalysisValidationOptions = {
+    noteDivision: options.settings?.noteDivision,
     enforceStackHints: true,
     externalReferenceTitles: [
       ...(options.externalReferenceTitles ?? []),
@@ -593,6 +597,9 @@ export function createReviewBatchFromAnalysisPlan(
     const details = validation.errors.map((error) => `${error.path} ${error.message}`).join("；");
     throw new Error(`知识库 Skill v2 分析计划无效：${details}`);
   }
+
+  const findRelations = options.settings?.findRelations !== false;
+  if (!findRelations) validation.output.relations = [];
 
   const stackBySourceId = new Map(
     validation.output.stackDecisions.map((decision) => [decision.sourceId, decision.name]),
@@ -635,7 +642,7 @@ export function createReviewBatchFromAnalysisPlan(
     options.vaultContext ?? null,
   );
   const usesNodePlacement = numberedSections.some((section) => section.placement);
-  const promotionPlan = usesNodePlacement
+  const promotionPlan = usesNodePlacement || !findRelations
     ? { notes: topicFolderPlan.notes, moves: [], relations: [] }
     : applyExistingTopicPromotions(
         topicFolderPlan.notes,
@@ -672,7 +679,12 @@ export function createReviewBatchFromAnalysisPlan(
   ];
   const unresolvedRelations = collectUnresolvedNodeRelations(relationCandidates, uniquePlan.references, vaultIndex);
   const relations = normalizeRelations(relationCandidates, uniquePlan.references, vaultIndex);
-  const notes = uniqueNotes.map((note) => normalizeGeneratedNote(note, relations));
+  const signature = normalizeReviewSettings(options.settings).signature;
+  const notes = uniqueNotes.map((note) => {
+    const author = note.status === "新建笔记" ? signature : options.vaultContext?.notes.find((existing) =>
+      normalizeVaultRelativePath(existing.path) === normalizeVaultRelativePath(note.existingVaultPath ?? ""))?.signature;
+    return normalizeGeneratedNote({ ...note, ...(author ? { signature: author } : {}) }, relations, "body");
+  });
 
   return {
     id: createBatchId(now),
@@ -741,7 +753,7 @@ export function adaptReviewSkillOutputToAnalysisPlan(
         ? { parentId: sectionIdByTitle.get(normalizeComparableText(parentRelation.source)) }
         : {}),
       status: note.status,
-      body: note.markdown,
+      body: stripManagedMarkdownSections(stripLeadingTitle(note.markdown, note.title)),
       formulas: [],
       imagePlacements: [],
       evidence: ["兼容 v1 笔记内容"],
@@ -2149,10 +2161,14 @@ function normalizeComparableText(value: string) {
   return value.replace(/\s+/g, "").toLowerCase();
 }
 
-function normalizeGeneratedNote(note: GeneratedNote, relations: KnowledgeRelation[]): GeneratedNote {
+function normalizeGeneratedNote(
+  note: GeneratedNote,
+  relations: KnowledgeRelation[],
+  markdownKind: "managed" | "body" = "managed",
+): GeneratedNote {
   return {
     ...note,
-    markdown: normalizeGeneratedNoteMarkdown(note, relations),
+    markdown: normalizeGeneratedNoteMarkdown(note, relations, markdownKind),
   };
 }
 
@@ -2186,9 +2202,9 @@ function normalizeGeneratedNotePathSegment(segment: string) {
   };
 }
 
-function normalizeGeneratedNoteMarkdown(note: GeneratedNote, relations: KnowledgeRelation[]) {
+function normalizeGeneratedNoteMarkdown(note: GeneratedNote, relations: KnowledgeRelation[], markdownKind: "managed" | "body") {
   const body = formatKnowledgeMarkdown(
-    stripManagedMarkdownSections(stripLeadingTitle(note.markdown, note.title)),
+    markdownKind === "body" ? note.markdown : stripManagedMarkdownSections(stripLeadingTitle(note.markdown, note.title)),
   );
   const metadata = buildNoteMetadata(note, relations);
   const childLinks = getChildRelationTargets(note, relations);
@@ -2203,6 +2219,7 @@ function normalizeGeneratedNoteMarkdown(note: GeneratedNote, relations: Knowledg
 
 function buildNoteMetadata(note: GeneratedNote, relations: KnowledgeRelation[]) {
   const metadata = [`粒度：${note.grain}`];
+  if (note.signature) metadata.push(`署名：${note.signature.replace(/[\\`*_{}\[\]<>|#]/g, "\\$&")}`);
   const parents = getParentRelationSources(note, relations);
   const prerequisites = getPrerequisiteRelationTargets(note, relations);
 
@@ -2263,8 +2280,29 @@ function stripManagedMarkdownSections(markdown: string) {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const kept: string[] = [];
   let skippingSection = false;
+  let inMetadata = true;
+  let fence: { marker: string; length: number } | null = null;
 
   for (const line of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (!skippingSection) kept.push(line);
+      if (fenceMatch && fenceMatch[1][0] === fence.marker
+        && fenceMatch[1].length >= fence.length && !fenceMatch[2].trim()) fence = null;
+      continue;
+    }
+    if (fenceMatch) {
+      inMetadata = false;
+      fence = { marker: fenceMatch[1][0], length: fenceMatch[1].length };
+      if (!skippingSection) kept.push(line);
+      continue;
+    }
+
+    if (inMetadata && /^(粒度|署名|归类|上级主题|前置知识|前置语法|相关笔记|相关主题)\s*[：:]/.test(line.trim())) {
+      continue;
+    }
+    if (line.trim()) inMetadata = false;
+
     if (/^#{2,6}\s*(相关笔记|相关主题|分支知识|后续枝节|下级知识|子分支)\s*$/.test(line.trim())) {
       skippingSection = true;
       continue;
@@ -2275,10 +2313,6 @@ function stripManagedMarkdownSections(markdown: string) {
     }
 
     if (skippingSection) continue;
-
-    if (/^(粒度|归类|上级主题|前置知识|前置语法|相关笔记|相关主题)\s*[：:]/.test(line.trim())) {
-      continue;
-    }
 
     kept.push(line);
   }

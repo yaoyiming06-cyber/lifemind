@@ -12,6 +12,7 @@ import {
   toSourceStructureSignal,
   type SourceStructureSignal,
 } from "./lifemind-source-structure";
+import { buildReviewPreferenceConstraints, type ReviewGenerationPreferences } from "./lifemind-review-settings";
 
 export const REVIEW_SKILL_PROTOCOL_VERSION = "lifemind.review.v1";
 export const REVIEW_ANALYSIS_PROTOCOL_VERSION = "lifemind.review.v2";
@@ -133,6 +134,7 @@ export type VaultKnowledgeNote = {
   root: string;
   headings: string[];
   snippet: string;
+  signature?: string;
   modifiedAt?: number;
 };
 
@@ -190,6 +192,7 @@ export type ReviewAnalysisRequest = {
   protocolVersion: typeof REVIEW_ANALYSIS_PROTOCOL_VERSION;
   task: "review_uploaded_knowledge";
   locale: "zh-CN";
+  reviewSettings?: ReviewGenerationPreferences;
   reviewMode?: "single-pass" | "draft-pass" | "final-pass" | "repair-pass";
   sources: IntakeSource[];
   pdfEvidenceImages?: Array<{
@@ -247,6 +250,7 @@ export type ReviewAnalysisValidationResult =
   | { ok: false; output: null; errors: ReviewSkillValidationError[] };
 
 export type ReviewAnalysisValidationOptions = {
+  noteDivision?: ReviewGenerationPreferences["noteDivision"];
   enforceStackHints?: boolean;
   externalReferenceTitles?: string[];
   knownRootNames?: string[];
@@ -292,7 +296,7 @@ export function getPdfPageAssetId(sourceId: string, page: number) {
   return `pdf-page-${safeSourceId}-page-${page}`;
 }
 
-export function buildReviewSkillSystemPrompt() {
+export function buildReviewSkillSystemPrompt(preferences?: ReviewGenerationPreferences) {
   return [
     "你是 lifemind 知识库审理 Skill，只负责审理用户上传的学习材料，并返回严格 JSON。当前输出协议是 lifemind.review.v2。",
     "不要直接写入 Obsidian，不要执行文件操作，不要调用外部工具。",
@@ -301,7 +305,7 @@ export function buildReviewSkillSystemPrompt() {
     "笔记应保留用户学习后的知识，而不是简单照搬原文。",
     "示例、注释和代码块只能作为证据，不得扩写成新的知识点；表格内容同样只能作为证据。",
     "不要把示例、注释或代码块里的例子当成新的结论去单独命名笔记。",
-    "若一篇材料包含概念、步骤、代码、对比等不同知识块，应拆成多篇 sections，但只限原文已经明确出现的块。",
+    "若一篇材料包含概念、步骤、代码、对比等不同知识块，应按 reviewSettings.noteDivision 决定分篇或在同篇中分节，但只限原文已经明确出现的块。",
     "必须调用 submit_review_plan 工具提交分析计划；不要只把 JSON 放在普通 message.content 中。",
     "若材料包含某个工具/技术的总览、基本概念、应用步骤、具体代码，应拆成总览段与多个分支段，并用 parentId、包含、递进、前置知识关系串联。",
     "若同一既有大目录下有多篇新分支属于同一个具体主题，应创建一个整合主题 section，并让这些分支用 parentId 指向它；同一大目录也可以有多个不同整合主题，不能只按路径强行合并。",
@@ -338,13 +342,13 @@ export function buildReviewSkillSystemPrompt() {
     "vaultContext.notes 是内容和关系参考；vaultIndex 才是可选择的真实目录、根节点和笔记节点集合。",
     "型号、芯片、库名、框架名出现在正文时，通常只是适用对象或示例；只有当材料主题就是该对象本身，才把它作为目录父级。",
     "相似旧笔记只用于建立关系，不等于分类目录；不要仅因为某旧笔记相关，就把新术语塞进该旧笔记所在分支。",
-    "若请求 reviewMode 为 final-pass 且包含 previousAnalysisPlan，请把 previousAnalysisPlan 当作第一轮草案进行复审：保留正确判断，修正结构、命名、拆分颗粒度和关系，并只返回最终定稿 JSON。",
+    "若请求 reviewMode 为 final-pass 且包含 previousAnalysisPlan，请复审上一轮有效计划：保留正确判断，核对完整内容覆盖，修正结构、命名、划分颗粒度和关系，并只返回完整定稿 JSON。每轮必须遵循相同 reviewSettings。",
     "若请求包含 protocolRepair 或 reviewMode 为 repair-pass，这是对协议格式的定向修复：优先保留原有知识判断，忽略不完整或损坏的 previousOutput，基于原始 sources 重新生成一个完整、紧凑、可解析的 JSON；不要逐字复述整篇 PDF，不要增加无关 sections。",
     "普通文本来源的技术栈根目录和放置节点必须能在来源标题、正文或已有目录候选中找到语义依据；PDF 来源的放置节点由你的语义结构输出决定，但不能使用页面提取噪声、页眉页脚、文件管理描述或泛化桶名；如果无法确认，放入 uncertain，不要编造节点。",
     "旧协议 path 最多使用三层相对目录；新协议通过节点 ID 表达放置位置。",
     "遇到同一技术栈的新材料时，不要重新创建孤立根目录；应沿用既有根目录，并通过前置知识、包含、递进等关系连接到既有笔记。",
-    "控制颗粒度：少量材料通常生成 2-4 篇笔记，最多 5 篇；不要把每一个命令、步骤、短句都单独生成小颗粒度笔记。",
-    "优先保持两层结构：总览页 + 中颗粒度分支页；只有当知识点足够独立、可复用、正文能支撑时才创建小颗粒度页。",
+    ...(preferences ? buildReviewPreferenceConstraints(preferences) : ["控制颗粒度：少量材料通常生成 2-4 篇笔记，最多 5 篇；不要把每一个命令、步骤、短句都单独生成小颗粒度笔记。"]),
+    "组织规则以 reviewSettings 优先：合并模式可以在同一笔记内用标题组织；自动或细分模式优先总览页与分支页，仅独立、可复用且正文充分的知识点才单独分篇。findRelations 为 false 时，所有额外关系指令不执行，仍保留 parentId 结构与目录归类。",
     "命令清单、连续步骤、短操作项应合并到“应用步骤”或“常用命令与代码”一类分支页中。",
     "输出必须是单个 JSON 对象，protocolVersion 必须为 lifemind.review.v2，不要包裹 Markdown 代码块。",
     "sections[].id 必须是非空稳定字符串，建议使用 sourceId-topic-slug；不要留空。",
@@ -366,6 +370,7 @@ export function createReviewAnalysisRequest(
   sources: IntakeSource[],
   vaultContext?: VaultKnowledgeContext | null,
   options: {
+    reviewSettings?: ReviewGenerationPreferences;
     reviewMode?: ReviewAnalysisRequest["reviewMode"];
     previousAnalysisPlan?: ReviewAnalysisPlan;
     protocolRepair?: ReviewAnalysisRequest["protocolRepair"];
@@ -491,7 +496,7 @@ export function createReviewAnalysisRequest(
       "PDF 正文只用于理解知识内容，不要把正文里的“目录/文件夹/全部放一起”等普通文字或页面视觉噪声当成目录指令。",
       "既有 Vault 笔记只用于关系判断和复用，不要因为相似旧笔记就把新知识塞进错误分支。",
       "旧协议 path 只能是技术栈根目录下的相对目录数组；新协议不填写 path。不要把型号、芯片、模块名当作默认父目录。",
-      "拆分依据是知识内容和用途，不是每个短句或命令；少量材料通常生成 2-4 个 sections，最多 5 个。",
+      ...(options.reviewSettings ? buildReviewPreferenceConstraints(options.reviewSettings) : ["拆分依据是知识内容和用途，不是每个短句或命令；少量材料通常生成 2-4 个 sections，最多 5 个。"]),
       "优先生成总览段和有独立主题的分支段；使用 parentId 表达父子结构，使用 relations 表达额外语义关系。",
       "若 reviewMode 是 final-pass，必须基于原文、vaultContext 和 previousAnalysisPlan 重新审校，不要机械复读草案。",
       "旧协议 path 最多三层相对目录；新协议的 placement 必须选择 vaultIndex 节点，不能包含页面提取噪声或泛化桶名。",
@@ -504,6 +509,7 @@ export function createReviewAnalysisRequest(
       analysisPlan: "ReviewAnalysisPlan",
     },
     ...(options.reviewMode ? { reviewMode: options.reviewMode } : {}),
+    ...(options.reviewSettings ? { reviewSettings: options.reviewSettings } : {}),
     ...(options.previousAnalysisPlan ? { previousAnalysisPlan: options.previousAnalysisPlan } : {}),
     ...(options.protocolRepair ? { protocolRepair: options.protocolRepair } : {}),
   };
@@ -1047,6 +1053,7 @@ export function normalizeVaultContext(context?: VaultKnowledgeContext | null): V
         root,
         headings: note.headings.map((heading) => heading.trim()).filter(Boolean).slice(0, 8),
         snippet: note.snippet.trim().slice(0, 500),
+        ...(note.signature?.trim() ? { signature: note.signature.trim() } : {}),
         ...(typeof note.modifiedAt === "number" ? { modifiedAt: note.modifiedAt } : {}),
       };
     })
@@ -1164,7 +1171,7 @@ export function validateReviewAnalysisPlan(
   const uncertain = validateUncertain(readRequiredArray(candidate, "uncertain", errors), errors);
 
   validateAnalysisStructure(stackDecisions, normalizedSections, relations, sources, errors, options, pageCoverage);
-  validateAnalysisGranularityPolicy(normalizedSections, sources, errors);
+  validateAnalysisGranularityPolicy(normalizedSections, sources, errors, options.noteDivision);
   validateAnalysisSemanticQuality(stackDecisions, normalizedSections, sources, errors, options);
 
   if (errors.length > 0) return failAnalysis(errors);
@@ -2347,14 +2354,16 @@ function validateAnalysisGranularityPolicy(
   sections: ReviewAnalysisSection[],
   sources: IntakeSource[],
   errors: ReviewSkillValidationError[],
+  noteDivision?: ReviewGenerationPreferences["noteDivision"],
 ) {
   const totalContentLength = sources.reduce((sum, source) => sum + source.content.trim().length, 0);
 
-  if (totalContentLength > 2000 || sections.length <= 5) return;
+  const limit = noteDivision === "fine" ? 8 : 5;
+  if (totalContentLength > 2000 || sections.length <= limit) return;
 
   errors.push({
     path: "$.sections",
-    message: "少量输入不要过度拆分：2000 字以内最多生成 5 个知识分段。",
+    message: `少量输入不要过度拆分：2000 字以内最多生成 ${limit} 个知识分段。`,
   });
 }
 

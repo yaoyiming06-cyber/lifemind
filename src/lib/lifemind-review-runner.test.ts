@@ -8,7 +8,7 @@ import {
   type OpenAICompatibleModelRequest,
   type ReviewModelUsage,
 } from "./lifemind-review-runner";
-import type { IntakeSource } from "./lifemind-core";
+import { buildVaultKnowledgeIndex, buildVaultWriteFiles, createReviewBatchFromAnalysisPlan, type IntakeSource } from "./lifemind-core";
 
 const source = {
   id: "cost-test-source",
@@ -99,6 +99,186 @@ function responseFor(
     { status: 200, headers: { "Content-Type": "application/json" } },
   );
 }
+
+describe("review settings", () => {
+  const settings = { noteDivision: "auto" as const, findRelations: true, qualityReviews: 1 as const, signature: "" };
+
+  it.each([0, 1, 2, 3] as const)("runs initial generation plus %i quality reviews", async (qualityReviews) => {
+    const requests: Array<OpenAICompatibleModelRequest> = [];
+    const result = await runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      settings: { ...settings, qualityReviews },
+      modelInvoker: async (payload) => {
+        requests.push(payload);
+        const plan = createPlan();
+        plan.sections[0].body = `Git 用于版本管理。第 ${requests.length} 轮。`;
+        return JSON.stringify(plan);
+      },
+    });
+    expect(requests).toHaveLength(qualityReviews + 1);
+    expect(requests[0].request.reviewMode).toBe(qualityReviews ? "draft-pass" : "single-pass");
+    for (let index = 1; index < requests.length; index += 1) {
+      expect(requests[index].request.reviewMode).toBe("final-pass");
+      expect(requests[index].request.previousAnalysisPlan?.sections[0].body).toContain(`第 ${index} 轮`);
+    }
+    expect(result.batch.notes[0].markdown).toContain(`第 ${qualityReviews + 1} 轮`);
+  });
+
+  it("keeps preferences during mandatory repair even with zero quality reviews", async () => {
+    const requests: Array<OpenAICompatibleModelRequest> = [];
+    await runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      settings: { ...settings, noteDivision: "compact", findRelations: false, qualityReviews: 0 },
+      modelInvoker: async (payload) => {
+        requests.push(payload);
+        return requests.length === 1 ? "{truncated" : JSON.stringify(createPlan());
+      },
+    });
+    expect(requests).toHaveLength(2);
+    expect(requests[1].request.reviewMode).toBe("repair-pass");
+    for (const payload of requests) {
+      expect(payload.request.reviewSettings).toEqual({ noteDivision: "compact", findRelations: false });
+      expect(payload.request.constraints.join("\n")).toContain("不删减");
+      expect(payload.request.constraints.join("\n")).toContain("relations 必须为空");
+    }
+  });
+
+  it("keeps the latest valid plan when a later quality review fails", async () => {
+    let count = 0;
+    const result = await runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      settings: { ...settings, qualityReviews: 3 },
+      modelInvoker: async () => {
+        count += 1;
+        if (count === 3) throw new Error("连接中断");
+        const plan = createPlan();
+        plan.sections[0].body = `Git 用于版本管理。第 ${count} 轮有效。`;
+        return { output: JSON.stringify(plan), usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15, promptCacheHitTokens: 0, promptCacheMissTokens: 10, reasoningTokens: 0 } };
+      },
+    });
+    expect(count).toBe(3);
+    expect(result.batch.notes[0].markdown).toContain("第 2 轮有效");
+    expect(result.message).toContain("已完成 1 / 3 次质量复审");
+    expect(result.message).toContain("连接中断");
+    expect(result.usage).toMatchObject({ requestCount: 3, usageAvailable: false });
+  });
+
+  it("counts usage from rejected quality and repair responses while keeping the valid draft", async () => {
+    let count = 0;
+    const usage: ReviewModelUsage = { promptTokens: 10, completionTokens: 5, totalTokens: 15, promptCacheHitTokens: 0, promptCacheMissTokens: 10, reasoningTokens: 0 };
+    const result = await runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false, settings,
+      modelInvoker: async () => ({ output: ++count === 1 ? JSON.stringify(createPlan()) : "{invalid", usage }),
+    });
+    expect(result.batch.notes).toHaveLength(1);
+    expect(result.usage).toMatchObject({ requestCount: 3, totalTokens: 45, usageAvailable: true });
+    expect(result.message).toContain("已保留最近一轮有效结果");
+  });
+
+  it("allows six supported sections in fine mode but still rejects them in auto mode", async () => {
+    const plan = createPlan();
+    plan.sections = Array.from({ length: 6 }, (_, index) => ({
+      ...plan.sections[0], id: `git-section-${index}`, title: `Git 主题 ${index + 1}`,
+    }));
+    const config = {
+      provider: "deepseek" as const, apiKey: "test-key", fallbackToLocal: false,
+      modelInvoker: async () => JSON.stringify(plan),
+    };
+    const result = await runReviewSkill([source], { ...config, settings: { ...settings, noteDivision: "fine", qualityReviews: 0 } });
+    expect(result.batch.notes).toHaveLength(6);
+    await expect(runReviewSkill([source], { ...config, settings: { ...settings, qualityReviews: 0 } })).rejects.toThrow("最多生成 5");
+  });
+
+  const vaultContext = {
+    roots: [{ name: "Git", noteCount: 1, paths: ["Git", "Git/分支"] }],
+    notes: [{ title: "Git 分支", path: "Git/分支/Git 分支.md", root: "Git", headings: [], snippet: "分支用于隔离功能开发。" }],
+  };
+
+  function relatedPlan() {
+    const plan = createPlan();
+    const parent = plan.sections[0];
+    plan.sections.push({ ...parent, id: "git-child", title: "Git 提交", parentId: parent.id, grain: "小颗粒度", body: "提交用于保存阶段性成果。" });
+    const oldId = buildVaultKnowledgeIndex(vaultContext).find((node) => node.kind === "note")!.id;
+    return { ...plan, relations: [{ type: "前置知识", sourceNodeId: "git-child", targetNodeId: oldId, evidence: "分支用于隔离功能开发", confidence: "高" }] };
+  }
+
+  it("finds batch and existing Vault relationships when enabled", async () => {
+    const result = await runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false, vaultContext,
+      settings: { ...settings, qualityReviews: 0 },
+      modelInvoker: async (payload) => {
+        expect(payload.request.reviewSettings?.findRelations).toBe(true);
+        expect(payload.request.vaultContext?.notes[0].title).toBe("Git 分支");
+        expect(payload.request.constraints.join("\n")).toContain("Vault 旧笔记");
+        return JSON.stringify(relatedPlan());
+      },
+    });
+    expect(result.batch.relations.map((item) => item.type)).toContain("包含");
+    expect(result.batch.relations).toContainEqual(expect.objectContaining({ type: "前置知识", target: "Git 分支" }));
+  });
+
+  it("disables extra links while preserving hierarchy, numbering and Vault context", async () => {
+    const result = await runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false, vaultContext,
+      settings: { ...settings, findRelations: false, qualityReviews: 0, signature: "  明明  " },
+      modelInvoker: async (payload) => {
+        expect(payload.request.vaultIndex?.some((node) => node.kind === "note")).toBe(true);
+        return JSON.stringify(relatedPlan());
+      },
+    });
+    expect(result.batch.relations).toHaveLength(1);
+    expect(result.batch.relations[0].type).toBe("包含");
+    expect(result.batch.notes.every((note) => /^\d+\.\d+ /.test(note.title))).toBe(true);
+    expect(result.batch.notes.every((note) => note.path.split(" / ").length >= 2)).toBe(true);
+    expect(buildVaultWriteFiles(result.batch).every((file) => file.content.includes("署名：明明"))).toBe(true);
+  });
+
+  it("omits empty signatures and does not assign a new signature to merged notes", () => {
+    const plan = createPlan();
+    const oldId = buildVaultKnowledgeIndex(vaultContext).find((node) => node.kind === "note")!.id;
+    const { path, ...section } = plan.sections[0];
+    void path;
+    const merged = { ...plan, sections: [{ ...section, status: "合并到旧笔记", existingNoteTitle: "Git 分支", placement: { mode: "existing-note", parentNodeId: null, targetNodeId: oldId, branchName: null } }] };
+    const result = createReviewBatchFromAnalysisPlan([source], merged, { vaultContext, settings: { ...settings, signature: "新人" } });
+    expect(result.notes[0].markdown).not.toContain("署名：新人");
+    const signedContext = { ...vaultContext, notes: vaultContext.notes.map((note) => ({ ...note, signature: "原作者 *甲*" })) };
+    const signed = createReviewBatchFromAnalysisPlan([source], merged, { vaultContext: signedContext, settings: { ...settings, signature: "新人" } });
+    expect(signed.notes[0].signature).toBe("原作者 *甲*");
+    expect(buildVaultWriteFiles(signed)[0].content).toContain("署名：原作者 \\*甲\\*");
+    const blank = createReviewBatchFromAnalysisPlan([source], plan, { settings });
+    expect(blank.notes[0].markdown).not.toContain("署名：");
+  });
+
+  it.each(["", "本次作者"])("preserves body fields and fenced examples when signature is %s", (signature) => {
+    const plan = createPlan();
+    plan.sections[0].body = [
+      "## 正文",
+      "署名：文档中需要填写的字段。",
+      "粒度：数据表中的业务字段。",
+      "```text",
+      "署名：代码示例的作者",
+      "## 相关笔记",
+      "前置知识：示例中的原始内容",
+      "```",
+    ].join("\n");
+    const batch = createReviewBatchFromAnalysisPlan([source], plan, { settings: { ...settings, signature } });
+    const content = buildVaultWriteFiles(batch)[0].content;
+    expect(content).toContain("署名：文档中需要填写的字段。");
+    expect(content).toContain("粒度：数据表中的业务字段。");
+    expect(content).toContain("```text\n署名：代码示例的作者\n## 相关笔记\n前置知识：示例中的原始内容\n```");
+    if (signature) expect(content.match(/署名：本次作者/g)).toHaveLength(1);
+  });
+
+  it.each([
+    "署名：Git 提交记录中的作者字段。",
+    "    署名：代码示例的作者",
+  ])("preserves pure section bodies starting with %s", (body) => {
+    const plan = createPlan();
+    plan.sections[0].body = body;
+    const batch = createReviewBatchFromAnalysisPlan([source], plan, { settings });
+    expect(buildVaultWriteFiles(batch)[0].content).toContain(body.trim());
+  });
+});
 
 describe("review usage accounting", () => {
   it("accepts model placements for extracted PDF images and writes only that image", async () => {

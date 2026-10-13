@@ -354,6 +354,46 @@ pre { font-family: var(--font-code); }
 .logic-link-inline-actions { display: flex; flex-wrap: wrap; gap: 10px; padding: 22px 0; border-top: 1px solid var(--line); }
 .transaction-receipt { color: var(--text-soft); font-size: 11px; border-top: 1px solid var(--line); padding-top: 20px; margin-top: 26px; overflow-wrap: anywhere; }
 .settings-list { max-width: 980px; margin-bottom: 20px; }
+.review-settings-panel { --review-control-line: #c6c6c6; }
+.review-setting-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 32px; padding: 28px 0; border: 0; border-bottom: 1px solid var(--line); min-width: 0; margin: 0; }
+.review-setting-row:first-child { padding-top: 8px; }
+.review-setting-copy { max-width: 56ch; min-width: 0; }
+.review-setting-row h3, .review-setting-label, .review-setting-row legend { display: block; font-size: 17px; font-weight: 600; line-height: 1.5; }
+.review-setting-row legend { float: left; width: 100%; padding: 0; margin-bottom: 8px; }
+.review-setting-help { color: #666; font-size: 14px; line-height: 1.9; margin: 8px 0 0; }
+.division-setting { display: block; }
+.division-setting .review-setting-help { clear: both; margin-top: 0; }
+.division-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 20px; }
+.division-choice { position: relative; display: flex; align-items: flex-start; gap: 10px; padding: 15px; border: 1px solid var(--review-control-line); border-radius: 8px; cursor: pointer; }
+.division-choice:hover { background: #fafafa; }
+.division-choice:has(input:checked) { border-color: var(--foreground); background: #f7f7f7; }
+.division-choice:has(input:focus-visible) { outline: 2px solid var(--blue); outline-offset: 3px; }
+.division-choice input { flex: 0 0 16px; width: 16px; height: 16px; min-height: 0; margin: 5px 0 0; padding: 0; accent-color: var(--foreground); }
+.division-choice-copy { display: grid; gap: 5px; }
+.division-choice-copy strong { font-size: 15px; font-weight: 600; }
+.division-choice-copy > span { font-size: 13px; color: #666; line-height: 1.7; }
+.review-relations-switch { position: relative; display: flex; align-items: center; flex: 0 0 auto; gap: 10px; min-height: 44px; cursor: pointer; font-size: 13px; }
+.review-relations-switch input { position: absolute; right: 0; width: 44px; height: 44px; min-height: 0; margin: 0; padding: 0; opacity: 0; cursor: pointer; }
+.review-switch-track { position: relative; display: block; width: 44px; height: 26px; border: 1px solid #999; border-radius: 16px; background: #e5e5e5; pointer-events: none; }
+.review-switch-track > span { position: absolute; left: 3px; top: 3px; width: 18px; height: 18px; background: #fff; border-radius: 50%; }
+.review-relations-switch input:checked + .review-switch-track { background: var(--foreground); border-color: var(--foreground); }
+.review-relations-switch input:checked + .review-switch-track > span { left: 21px; }
+.review-relations-switch input:focus-visible + .review-switch-track { outline: 2px solid var(--blue); outline-offset: 3px; }
+.review-setting-row select, .signature-setting > input { min-height: 44px; width: 164px; flex: 0 0 164px; border: 1px solid var(--review-control-line); border-radius: 6px; padding: 10px 12px; font: inherit; font-size: 14px; color: var(--foreground); background: #fff; margin: 0; }
+.signature-setting > input { width: 240px; flex-basis: 240px; }
+.signature-setting > input::placeholder { color: #737373; }
+.review-setting-optional { margin-left: 10px; font-size: 13px; font-weight: 400; color: #666; }
+.review-settings-panel .setting-action { min-height: 44px; flex-shrink: 0; }
+.review-settings-footer { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding-top: 24px; }
+.review-settings-footer p { color: #666; font-size: 13px; line-height: 1.8; margin: 0; }
+@media (max-width: 760px) {
+  .review-setting-row { flex-direction: column; gap: 16px; padding: 24px 0; }
+  .division-choices { gap: 8px; }
+  .division-choice { padding: 12px 8px; flex-direction: column; gap: 8px; }
+  .division-choice-copy > span { font-size: 12px; }
+  .review-setting-row select, .signature-setting > input { width: 100%; flex-basis: auto; }
+  .review-settings-footer { align-items: flex-start; gap: 16px; flex-direction: column; }
+}
 .setting-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 22px; align-items: start; border-bottom: 1px solid var(--line); padding: 30px 0; }
 .setting-row:first-child { padding-top: 9px; }
 .setting-row > svg { margin-top: 5px; color: #777; stroke-width: 1.5; }

@@ -163,6 +163,7 @@ struct VaultKnowledgeNote {
     root: String,
     headings: Vec<String>,
     snippet: String,
+    signature: Option<String>,
     modified_at: Option<u64>,
 }
 
@@ -1808,6 +1809,7 @@ fn scan_vault_knowledge_files(vault_root: &str) -> Result<VaultKnowledgeContext,
             root: root.clone(),
             headings,
             snippet,
+            signature: extract_markdown_signature(&content),
             modified_at,
         });
         push_vault_relation(
@@ -1958,6 +1960,38 @@ fn extract_markdown_headings(content: &str) -> Vec<String> {
         .collect()
 }
 
+fn extract_markdown_signature(content: &str) -> Option<String> {
+    let mut in_frontmatter = false;
+    for (index, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if index == 0 && trimmed == "---" {
+            in_frontmatter = true;
+            continue;
+        }
+        if in_frontmatter {
+            if trimmed == "---" { in_frontmatter = false; }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("# ") { continue; }
+        if let Some(value) = trimmed.strip_prefix("署名：") {
+            let mut signature = String::new();
+            let mut chars = value.trim().chars().peekable();
+            while let Some(character) = chars.next() {
+                if character == '\\' && chars.peek().is_some_and(|next| "\\`*_{}[]<>|#".contains(*next)) {
+                    signature.push(chars.next().unwrap());
+                } else {
+                    signature.push(character);
+                }
+            }
+            return if signature.is_empty() { None } else { Some(signature) };
+        }
+        if !["粒度：", "归类：", "上级主题：", "前置知识："].iter().any(|prefix| trimmed.starts_with(prefix)) {
+            break;
+        }
+    }
+    None
+}
+
 fn extract_markdown_snippet(content: &str) -> String {
     let mut lines = Vec::new();
     let mut in_frontmatter = false;
@@ -1987,6 +2021,7 @@ fn extract_markdown_snippet(content: &str) -> String {
             || trimmed.is_empty()
             || trimmed.starts_with('#')
             || trimmed.starts_with("粒度：")
+            || trimmed.starts_with("署名：")
             || trimmed.starts_with("归类：")
             || trimmed.starts_with("上级主题：")
             || trimmed.starts_with("前置知识：")
@@ -6272,6 +6307,16 @@ mod tests {
     }
 
     #[test]
+    fn reads_signature_only_from_note_metadata_and_unescapes_markdown() {
+        assert_eq!(
+            extract_markdown_signature("# 标题\n\n粒度：中颗粒度\n署名：原作者 \\*甲\\*\n归类：[[测试]]\n\n## 正文\n内容"),
+            Some("原作者 *甲*".to_string())
+        );
+        assert_eq!(extract_markdown_signature("## 正文\n署名：这是正文示例"), None);
+        assert_eq!(extract_markdown_signature("```text\n署名：代码示例\n```"), None);
+    }
+
+    #[test]
     fn scans_vault_knowledge_context_without_private_system_dirs() {
         let root = test_root("scan-vault-knowledge");
         let root_string = root.to_string_lossy().to_string();
@@ -6284,7 +6329,7 @@ mod tests {
         fs::create_dir_all(hidden.parent().unwrap()).unwrap();
         fs::write(
             &gpio,
-            "# GPIO 接口\n\n粒度：中颗粒度\n\n## 基本概念\nGPIO 用于通用输入输出，常配合 [[系统延时]] 等待外设稳定。\n\n## 寄存器配置\n配置模式。",
+            "# GPIO 接口\n\n粒度：中颗粒度\n署名：原作者\n\n## 基本概念\nGPIO 用于通用输入输出，常配合 [[系统延时]] 等待外设稳定。\n\n## 寄存器配置\n配置模式。",
         )
         .unwrap();
         fs::write(
@@ -6302,6 +6347,7 @@ mod tests {
         assert!(context.roots[0].paths.contains(&"嵌入式/GPIO".to_string()));
         assert!(context.notes.iter().any(|note| note.title == "GPIO 接口"
             && note.root == "嵌入式"
+            && note.signature.as_deref() == Some("原作者")
             && note.headings.contains(&"基本概念".to_string())
             && note.snippet.contains("GPIO 用于通用输入输出")));
         assert!(context

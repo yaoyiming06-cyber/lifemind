@@ -17,6 +17,7 @@ import {
   type LogicLinkUpdateDraft,
   type LogicLinkUpdateRequest,
 } from "./lifemind-link-update";
+import { normalizeReviewSettings, type ReviewSettings } from "./lifemind-review-settings";
 
 export type ReviewSkillProvider =
   | "local"
@@ -43,6 +44,7 @@ export const reviewModelProviderPresets: ReviewModelProviderPreset[] = [
 ];
 
 export type ReviewSkillRunnerConfig = {
+  settings?: ReviewSettings;
   provider: ReviewSkillProvider;
   baseUrl?: string;
   apiKey?: string;
@@ -470,10 +472,14 @@ export async function runReviewSkill(
   sources: IntakeSource[],
   config: ReviewSkillRunnerConfig,
 ): Promise<ReviewSkillRunResult> {
+  // Copy before the first await so edits apply only to a subsequent batch.
+  const settings = config.settings ? normalizeReviewSettings(config.settings) : undefined;
+  config = { ...config, settings };
   const selectedVaultContext = selectVaultContextForSources(config.vaultContext, sources);
-  const qualityPasses = config.qualityPasses ?? 1;
+  const qualityPasses = settings ? settings.qualityReviews + 1 : (config.qualityPasses ?? 1);
   const request = createReviewAnalysisRequest(sources, selectedVaultContext, {
-    reviewMode: qualityPasses === 2 ? "draft-pass" : "single-pass",
+    reviewMode: qualityPasses > 1 ? "draft-pass" : "single-pass",
+    reviewSettings: settings ? { noteDivision: settings.noteDivision, findRelations: settings.findRelations } : undefined,
   });
 
   if (config.provider === "local") {
@@ -483,17 +489,19 @@ export async function runReviewSkill(
       selectedVaultContext,
       "当前使用本地 fallback 审理，未调用外部模型。",
       false,
+      settings,
     );
   }
 
   try {
     const result =
-      qualityPasses === 2
-        ? await callExternalReviewSkillWithQualityPass(request, sources, selectedVaultContext, config)
+      qualityPasses > 1
+        ? await callExternalReviewSkillWithQualityPass(request, sources, selectedVaultContext, config, qualityPasses - 1)
         : await callExternalReviewSkillUntilValid(request, sources, config);
 
     return {
       batch: createReviewBatchFromAnalysisPlan(sources, result.output, {
+        settings,
         vaultContext: selectedVaultContext,
         allowedPdfImageEvidence: result.request.pdfEvidenceImages?.map(({ sourceId, page, assetId, kind }) => ({
           sourceId,
@@ -521,6 +529,7 @@ export async function runReviewSkill(
         selectedVaultContext,
         `外部模型审理失败，已使用本地 fallback：${reason}`,
         true,
+        settings,
       );
     }
 
@@ -555,6 +564,7 @@ async function callExternalReviewSkillUntilValid(
   request: ReviewAnalysisRequest,
   sources: IntakeSource[],
   config: ReviewSkillRunnerConfig,
+  usages: Array<ReviewModelUsage | undefined> = [],
 ): Promise<{
   output: ReviewAnalysisPlan;
   rawOutput: string;
@@ -565,6 +575,7 @@ async function callExternalReviewSkillUntilValid(
   qualityFallbackReason?: string;
 }> {
   const parseOptions = {
+    noteDivision: request.reviewSettings?.noteDivision,
     enforceStackHints: true,
     externalReferenceTitles: [
       ...(request.vaultContext?.notes.map((note) => note.title) ?? []),
@@ -581,7 +592,9 @@ async function callExternalReviewSkillUntilValid(
       kind,
     })) ?? [],
   };
+  const firstAttempt = usages.push(undefined) - 1;
   const firstResponse = await callExternalReviewSkill(request, config);
+  usages[firstAttempt] = firstResponse.usage;
   const firstRawOutput = firstResponse.output;
   const firstParsed = parseReviewAnalysisPlan(firstRawOutput, sources, parseOptions);
 
@@ -589,7 +602,7 @@ async function callExternalReviewSkillUntilValid(
     return {
       output: firstParsed.output,
       rawOutput: firstRawOutput,
-      usages: [firstResponse.usage],
+      usages,
       retried: false,
       request,
     };
@@ -599,6 +612,7 @@ async function callExternalReviewSkillUntilValid(
 
   const syntaxFailure = isJsonSyntaxValidationFailure(firstParsed.errors);
   const repairRequest = createReviewAnalysisRequest(sources, request.vaultContext, {
+    reviewSettings: request.reviewSettings,
     reviewMode: syntaxFailure ? "repair-pass" : request.reviewMode,
     previousAnalysisPlan: request.previousAnalysisPlan,
     protocolRepair: {
@@ -606,6 +620,7 @@ async function callExternalReviewSkillUntilValid(
       previousOutput: buildRepairPreviousOutput(firstRawOutput, syntaxFailure),
     },
   });
+  const repairAttempt = usages.push(undefined) - 1;
   const repairedResponse = await callExternalReviewSkill(
     repairRequest,
     syntaxFailure
@@ -618,8 +633,10 @@ async function callExternalReviewSkillUntilValid(
         }
       : config,
   );
+  usages[repairAttempt] = repairedResponse.usage;
   const repairedRawOutput = repairedResponse.output;
   const repairedParsed = parseReviewAnalysisPlan(repairedRawOutput, sources, {
+    noteDivision: repairRequest.reviewSettings?.noteDivision,
     enforceStackHints: true,
     externalReferenceTitles: [
       ...(repairRequest.vaultContext?.notes.map((note) => note.title) ?? []),
@@ -646,7 +663,7 @@ async function callExternalReviewSkillUntilValid(
   return {
     output: repairedParsed.output,
     rawOutput: repairedRawOutput,
-    usages: [firstResponse.usage, repairedResponse.usage],
+    usages,
     retried: true,
     request: repairRequest,
   };
@@ -657,42 +674,40 @@ async function callExternalReviewSkillWithQualityPass(
   sources: IntakeSource[],
   vaultContext: VaultKnowledgeContext | null,
   config: ReviewSkillRunnerConfig,
+  reviewCount: number,
 ) {
-  const draftResult = await callExternalReviewSkillUntilValid(draftRequest, sources, config);
-  const finalRequest = createReviewAnalysisRequest(sources, vaultContext, {
-    reviewMode: "final-pass",
-    previousAnalysisPlan: draftResult.output,
-  });
-
-  try {
-    const finalResult = await callExternalReviewSkillUntilValid(finalRequest, sources, config);
-
-    return {
-      ...finalResult,
-      usages: [...draftResult.usages, ...finalResult.usages],
-      retried: draftResult.retried || finalResult.retried,
-    };
-  } catch (error) {
-    return {
-      ...draftResult,
-      qualityFallbackToDraft: true,
-      qualityFallbackReason: error instanceof Error ? error.message : String(error),
-    };
+  const usages: Array<ReviewModelUsage | undefined> = [];
+  let latest = await callExternalReviewSkillUntilValid(draftRequest, sources, config, usages);
+  for (let completed = 0; completed < reviewCount; completed += 1) {
+    const finalRequest = createReviewAnalysisRequest(sources, vaultContext, {
+      reviewMode: "final-pass",
+      reviewSettings: draftRequest.reviewSettings,
+      previousAnalysisPlan: latest.output,
+    });
+    try {
+      const next = await callExternalReviewSkillUntilValid(finalRequest, sources, config, usages);
+      latest = { ...next, retried: latest.retried || next.retried };
+    } catch (error) {
+      return {
+        ...latest,
+        qualityFallbackToDraft: true,
+        qualityFallbackReason: `已完成 ${completed} / ${reviewCount} 次质量复审；已保留最近一轮有效结果：${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
   }
+  return latest;
 }
 
 function buildExternalReviewMessage(
   result: Awaited<ReturnType<typeof callExternalReviewSkillUntilValid>>,
-  qualityPasses: 1 | 2,
+  qualityPasses: number,
 ) {
-  if (qualityPasses === 2) {
+  if (qualityPasses > 1) {
     if (result.qualityFallbackToDraft) {
-      return `外部模型第一轮审理完成，第二轮复审未通过协议校验，已保留第一轮有效结果：${result.qualityFallbackReason}`;
+      return `质量复审未完成，${result.qualityFallbackReason}`;
     }
-
-    return result.retried
-      ? "外部模型二轮复审完成，期间有输出未通过协议校验并已自动重试。"
-      : "外部模型二轮复审完成，已采用第二轮定稿结果。";
+    const summary = qualityPasses === 2 ? "外部模型二轮复审完成（初次生成 + 1 次质量复审）" : `外部模型审理完成（初次生成 + ${qualityPasses - 1} 次质量复审）`;
+    return `${summary}，已采用最后一轮定稿结果。${result.retried ? "期间有输出未通过协议校验并已自动重试。" : ""}`;
   }
 
   return result.retried
@@ -706,16 +721,18 @@ function runLocalReviewSkill(
   vaultContext: VaultKnowledgeContext | null,
   message: string,
   usedFallback: boolean,
+  settings?: ReviewSettings,
 ): ReviewSkillRunResult {
   return {
     batch: createReviewBatch(sources, {
       vaultContext,
+      settings,
     }),
     provider: "local",
     usedFallback,
     request,
     usage: null,
-    message,
+    message: `${message}${settings ? " 本地规则不执行模型质量复审或语义划分；已应用关系开关和署名。" : ""}`,
   };
 }
 
@@ -733,7 +750,7 @@ async function callExternalReviewSkill(
   if (!apiKey) throw new Error("缺少模型 API Key。");
   if (!model) throw new Error("缺少模型名称。");
 
-  const systemPrompt = buildReviewSkillSystemPrompt();
+  const systemPrompt = buildReviewSkillSystemPrompt(request.reviewSettings);
 
   if (config.modelInvoker) {
     return normalizeModelInvocation(

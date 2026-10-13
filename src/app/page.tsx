@@ -26,6 +26,8 @@ import { IslandNavigation } from "@/components/ui/island-navigation";
 import { LifemindMark } from "@/components/lifemind-mark";
 import { StartupAnimation } from "@/components/startup-animation";
 import { InputSourceReader } from "@/components/input-source-reader";
+import { ReviewSettingsPanel } from "@/components/review-settings";
+import { defaultReviewSettings, normalizeReviewSettings, readStoredReviewSettings, reviewSettingsStorageKey, type ReviewSettings } from "@/lib/lifemind-review-settings";
 import { motion, AnimatePresence, useReducedMotion } from "@/lib/simple-motion";
 import {
   buildBatchPreviewRoot,
@@ -246,6 +248,11 @@ export default function Home() {
   const [webUrlDraft, setWebUrlDraft] = useState("");
   const [pendingFileItems, setPendingFileItems] = useState<PendingFileItem[]>([]);
   const [stackHint, setStackHint] = useState("");
+  const [reviewSettings, setReviewSettings] = useState<ReviewSettings>(() => {
+    try { return readStoredReviewSettings(typeof window === "undefined" ? null : window.localStorage.getItem(reviewSettingsStorageKey)); }
+    catch { return { ...defaultReviewSettings }; }
+  });
+  const [reviewSettingsStorageMessage, setReviewSettingsStorageMessage] = useState("");
   const [intakeError, setIntakeError] = useState("");
   const [reviewBatch, setReviewBatch] = useState<ReviewBatch | null>(null);
   const [reviewInputSources, setReviewInputSources] = useState<IntakeSource[]>([]);
@@ -745,7 +752,18 @@ export default function Home() {
     }
   }
 
+  function updateReviewSettings(next: ReviewSettings) {
+    setReviewSettings(next);
+    try {
+      window.localStorage.setItem(reviewSettingsStorageKey, JSON.stringify(normalizeReviewSettings(next)));
+      setReviewSettingsStorageMessage("");
+    } catch {
+      setReviewSettingsStorageMessage("本次选择已生效，但无法保存到本地；重启后需要重新设置。");
+    }
+  }
+
   async function commitReviewBatch(sources: IntakeSource[]) {
+    const settingsSnapshot = normalizeReviewSettings(reviewSettings);
     const readableSources = sources.filter((source) => source.content.trim().length > 0);
 
     if (readableSources.length === 0) {
@@ -785,7 +803,7 @@ export default function Home() {
         apiKey: modelApiKey,
         model: modelName,
         fallbackToLocal,
-        qualityPasses: 2,
+        settings: settingsSnapshot,
         vaultContext: vaultKnowledge.context,
         modelInvoker: isDesktopApp() ? invokeReviewSkillModel : undefined,
         diagnosticLogger: isDesktopApp()
@@ -1875,11 +1893,8 @@ export default function Home() {
 
             {activeNav === "入库" && activeTab === "审理设置" && (
               <motion.div key="review-settings" className="content-card settings-list" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-                <article className="setting-row">
-                  <WandSparkles size={19} />
-                  <div><h3>质量复审</h3><p>初稿生成后再复审一次，检查内容覆盖、公式和笔记结构。</p></div>
-                  <span className="setting-state">两轮审理</span>
-                </article>
+                <ReviewSettingsPanel settings={reviewSettings} onChange={updateReviewSettings}
+                  onReset={() => updateReviewSettings({ ...defaultReviewSettings })} storageMessage={reviewSettingsStorageMessage} />
               </motion.div>
             )}
 
