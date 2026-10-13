@@ -1776,6 +1776,82 @@ describe("lifemind review core", () => {
     expect(batch.relations).toContainEqual({ type: "前置知识", source: "1.3 Git 工具应用步骤", target: "1.2 Git 工具基本概念" });
   });
 
+  it("drops a batch-only overview that merely repeats its child topics", () => {
+    const source: IntakeSource = {
+      id: "src-java-batch-summary",
+      title: "Java 语法记录",
+      type: "text",
+      stackHint: "Java",
+      content: "foreach 遍历集合，println 输出文本，冒泡排序交换相邻元素。",
+    };
+    const plan = {
+      protocolVersion: REVIEW_ANALYSIS_PROTOCOL_VERSION,
+      stackDecisions: [{ sourceId: source.id, name: "Java", confidence: "高", evidence: ["用户提示"] }],
+      sections: [
+        {
+          id: "java-overview",
+          sourceId: source.id,
+          title: "Java 语法要点",
+          role: "总览",
+          grain: "大颗粒度",
+          path: ["Java"],
+          status: "新建笔记",
+          body: "本批次涵盖 foreach 遍历、println 输出和冒泡排序等 Java 语法要点。",
+          evidence: ["原文主题"],
+        },
+        {
+          id: "java-foreach",
+          sourceId: source.id,
+          title: "foreach 遍历",
+          role: "基本概念",
+          grain: "中颗粒度",
+          path: ["Java", "foreach"],
+          parentId: "java-overview",
+          status: "新建笔记",
+          body: "foreach 用于遍历集合。",
+          evidence: ["原文第一段"],
+        },
+        {
+          id: "java-println",
+          sourceId: source.id,
+          title: "println 输出",
+          role: "基本概念",
+          grain: "中颗粒度",
+          path: ["Java", "println"],
+          parentId: "java-overview",
+          status: "新建笔记",
+          body: "println 用于输出文本。",
+          evidence: ["原文第二段"],
+        },
+        {
+          id: "java-sort",
+          sourceId: source.id,
+          title: "冒泡排序",
+          role: "应用步骤",
+          grain: "中颗粒度",
+          path: ["Java", "冒泡排序"],
+          parentId: "java-overview",
+          status: "新建笔记",
+          body: "冒泡排序通过交换相邻元素完成排序。",
+          evidence: ["原文第三段"],
+        },
+      ],
+      relations: [{ type: "包含", source: "java-overview", target: "java-foreach", evidence: "主题包含分支", confidence: "高" }],
+      corrections: [],
+      uncertain: [],
+    };
+
+    const batch = createReviewBatchFromAnalysisPlan([source], plan);
+
+    expect(batch.notes.map((note) => note.title)).toEqual([
+      "1.1 foreach 遍历",
+      "1.2 println 输出",
+      "1.3 冒泡排序",
+    ]);
+    expect(batch.relations).not.toContainEqual(expect.objectContaining({ source: expect.stringContaining("Java 语法要点") }));
+    expect(batch.relations).not.toContainEqual(expect.objectContaining({ target: expect.stringContaining("Java 语法要点") }));
+  });
+
   it("places child sections inside separate integration folders under the same vault directory", () => {
     const source: IntakeSource = {
       id: "src-react-list-and-form",
@@ -2949,6 +3025,14 @@ git checkout -b feature/login`,
     expect(request.constraints).toContain("若 vaultContext 中已有同一技术栈或上级目录，优先沿用既有目录与导览结构。");
     expect(request.constraints).toContain("少量输入不要过度拆分：2000 字以内通常 2-4 篇，最多 5 篇。");
     expect(request.constraints).toContain("不要把每一个命令、步骤、短句都单独生成小颗粒度笔记。");
+  });
+
+  it("does not make a batch overview the default for explicit topic hierarchies", () => {
+    const prompt = buildReviewSkillSystemPrompt();
+
+    expect(prompt).toContain("只有原文明确提供了可独立复用的导读内容时，末级主题才形成导读页");
+    expect(prompt).toContain("不要为概括本批次而增加父级摘要");
+    expect(prompt).not.toContain("倾向生成末级主题导读页");
   });
 
   it("builds model-facing taxonomy candidates without local semantic path overrides", () => {

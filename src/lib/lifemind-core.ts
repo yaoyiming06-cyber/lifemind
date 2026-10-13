@@ -601,11 +601,16 @@ export function createReviewBatchFromAnalysisPlan(
   const findRelations = options.settings?.findRelations !== false;
   if (!findRelations) validation.output.relations = [];
 
+  const compactedPlan = pruneRedundantOverviewSections(
+    validation.output.sections,
+    validation.output.relations,
+  );
+
   const stackBySourceId = new Map(
     validation.output.stackDecisions.map((decision) => [decision.sourceId, decision.name]),
   );
   const numberedSections = applySectionNumbers(
-    orderAnalysisSections(validation.output.sections, normalizedSources, validation.output.pageCoverage),
+    orderAnalysisSections(compactedPlan.sections, normalizedSources, validation.output.pageCoverage),
     stackBySourceId,
     vaultIndex,
     options.vaultContext,
@@ -635,8 +640,8 @@ export function createReviewBatchFromAnalysisPlan(
   });
   const topicFolderPlan = applyAnalysisTopicFolderGrouping(
     pathNormalizedNotes,
-    validation.output.sections,
-    validation.output.relations,
+    compactedPlan.sections,
+    compactedPlan.relations,
     normalizedSources,
     vaultIndex,
     options.vaultContext ?? null,
@@ -668,10 +673,10 @@ export function createReviewBatchFromAnalysisPlan(
         ? [{ type: "包含" as const, source: section.parentId, target: section.id }]
         : [],
     ),
-    ...validation.output.relations.map((relation) => ({
+    ...compactedPlan.relations.map((relation) => ({
       type: relation.type,
-      source: resolveAnalysisReference(relation.source, validation.output.sections, uniquePlan.references),
-      target: resolveAnalysisReference(relation.target, validation.output.sections, uniquePlan.references),
+      source: resolveAnalysisReference(relation.source, compactedPlan.sections, uniquePlan.references),
+      target: resolveAnalysisReference(relation.target, compactedPlan.sections, uniquePlan.references),
       ...(relation.sourceNodeId ? { sourceNodeId: relation.sourceNodeId } : {}),
       ...(relation.targetNodeId ? { targetNodeId: relation.targetNodeId } : {}),
     })),
@@ -698,6 +703,169 @@ export function createReviewBatchFromAnalysisPlan(
     uncertain: [...validation.output.uncertain, ...unresolvedRelations, ...topicFolderPlan.uncertain, ...movePlan.uncertain],
   };
 }
+
+type CompactedAnalysisPlan = {
+  sections: ReviewAnalysisSection[];
+  relations: ReviewAnalysisRelation[];
+};
+
+/**
+ * A model may add a parent section that only restates the topics already split
+ * into child notes. Keep overviews with independent content, but drop these
+ * batch-only summaries before numbering, folder grouping, and relation wiring.
+ */
+function pruneRedundantOverviewSections(
+  sections: ReviewAnalysisSection[],
+  relations: ReviewAnalysisRelation[],
+): CompactedAnalysisPlan {
+  const childrenByParentId = new Map<string, ReviewAnalysisSection[]>();
+
+  for (const section of sections) {
+    if (!section.parentId) continue;
+    childrenByParentId.set(section.parentId, [
+      ...(childrenByParentId.get(section.parentId) ?? []),
+      section,
+    ]);
+  }
+
+  const removableIds = new Set(
+    sections
+      .filter((section) => {
+        const children = childrenByParentId.get(section.id) ?? [];
+        return (
+          section.status === "新建笔记" &&
+          children.length >= 2 &&
+          isOverviewLikeSection(section) &&
+          isBatchOnlyOverview(section, children)
+        );
+      })
+      .map((section) => section.id),
+  );
+
+  if (removableIds.size === 0) return { sections, relations };
+
+  const retainedSections = sections
+    .filter((section) => !removableIds.has(section.id))
+    .map((section) => {
+      if (!section.parentId || !removableIds.has(section.parentId)) return section;
+
+      const retainedParentId = findRetainedParentId(section.parentId, sections, removableIds);
+      return retainedParentId ? { ...section, parentId: retainedParentId } : omitParentId(section);
+    });
+  const removedTitles = new Set(
+    sections
+      .filter((section) => removableIds.has(section.id))
+      .map((section) => normalizeComparableText(stripSectionNumber(section.title))),
+  );
+  const referencesRemovedSection = (reference: string | undefined) => {
+    if (!reference) return false;
+    return removableIds.has(reference) || removedTitles.has(normalizeComparableText(stripSectionNumber(reference)));
+  };
+  const retainedRelations = relations.filter((relation) =>
+    !referencesRemovedSection(relation.sourceNodeId) &&
+    !referencesRemovedSection(relation.targetNodeId) &&
+    !referencesRemovedSection(relation.source) &&
+    !referencesRemovedSection(relation.target),
+  );
+
+  return { sections: retainedSections, relations: retainedRelations };
+}
+
+function findRetainedParentId(
+  parentId: string,
+  sections: ReviewAnalysisSection[],
+  removableIds: Set<string>,
+) {
+  const sectionById = new Map(sections.map((section) => [section.id, section]));
+  const visited = new Set<string>();
+  let currentId: string | undefined = parentId;
+
+  while (currentId && !visited.has(currentId)) {
+    visited.add(currentId);
+    if (!removableIds.has(currentId)) return currentId;
+    currentId = sectionById.get(currentId)?.parentId;
+  }
+
+  return undefined;
+}
+
+function omitParentId(section: ReviewAnalysisSection): ReviewAnalysisSection {
+  const withoutParent = { ...section };
+  delete withoutParent.parentId;
+  return withoutParent;
+}
+
+function isOverviewLikeSection(section: ReviewAnalysisSection) {
+  const role = normalizeComparableText(section.role);
+  const title = normalizeComparableText(stripSectionNumber(section.title));
+
+  return (
+    section.grain === "大颗粒度" ||
+    /总览|概览|概要|摘要|导览|知识地图/u.test(role) ||
+    /总览|概览|概要|摘要|导论|简介|要点|知识地图|整体/u.test(title)
+  );
+}
+
+function isBatchOnlyOverview(
+  section: ReviewAnalysisSection,
+  children: ReviewAnalysisSection[],
+) {
+  const body = section.body.trim();
+  if (!body || body.length > 360) return false;
+
+  const bodyTerms = extractOverviewTerms(body);
+  if (bodyTerms.length === 0) return false;
+
+  const childText = children.map((child) => `${child.title}\n${child.body}`).join("\n");
+  const childTerms = new Set(extractOverviewTerms(childText));
+  const overlap = bodyTerms.filter((term) => childTerms.has(term)).length / bodyTerms.length;
+  const summaryFraming = /本批次|本组|涵盖|包括|包含|涉及|主要|分为|概括|总结|分别/u.test(body);
+  const titleSignals = /总览|概览|概要|摘要|导论|简介|要点|知识地图|整体/u.test(
+    stripSectionNumber(section.title),
+  );
+
+  // A compact overview that is explicitly framed as a summary and whose
+  // meaningful terms all appear in child notes is a batch label, not a note.
+  return overlap >= 0.5 && (summaryFraming || titleSignals);
+}
+
+function extractOverviewTerms(value: string) {
+  const terms = new Set<string>();
+  const normalized = value.toLowerCase();
+
+  for (const token of normalized.match(/[a-z0-9+#._-]{2,}/gu) ?? []) {
+    terms.add(token);
+  }
+
+  for (const run of normalized.match(/[\u4e00-\u9fff]{2,}/gu) ?? []) {
+    for (let index = 0; index < run.length - 1; index += 1) {
+      terms.add(run.slice(index, index + 2));
+    }
+  }
+
+  return [...terms].filter((term) => !overviewTermStopWords.has(term));
+}
+
+const overviewTermStopWords = new Set([
+  "本批",
+  "批次",
+  "本组",
+  "涵盖",
+  "包括",
+  "包含",
+  "涉及",
+  "主要",
+  "分为",
+  "概括",
+  "总结",
+  "分别",
+  "相关",
+  "内容",
+  "知识",
+  "要点",
+  "语法",
+  "主题",
+]);
 
 export function adaptReviewSkillOutputToAnalysisPlan(
   sources: IntakeSource[],
