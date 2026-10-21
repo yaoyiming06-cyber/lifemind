@@ -222,6 +222,8 @@ struct ReviewModelInvocation {
     output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<ReviewModelUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -423,6 +425,7 @@ struct ChatCompletionResponse {
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
     message: Option<ChatCompletionMessage>,
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -933,11 +936,19 @@ fn call_deepseek_chat_model(
             .unwrap_or_else(|| format!("模型请求失败：HTTP {status}")));
     }
 
-    let message = parsed
+    let choice = parsed
         .choices
         .and_then(|mut choices| choices.drain(..).next())
-        .and_then(|choice| choice.message)
-        .ok_or_else(|| "DeepSeek 响应缺少 choices[0].message。".to_string())?;
+        .ok_or_else(|| "DeepSeek 响应缺少 choices[0]。".to_string())?;
+    let finish_reason = choice.finish_reason;
+    let length_limited = finish_reason.as_deref() == Some("length");
+    let message = match choice.message {
+        Some(message) => message,
+        None if length_limited => return Ok(ReviewModelInvocation {
+            output: String::new(), usage, finish_reason,
+        }),
+        None => return Err("DeepSeek 响应缺少 choices[0].message。".to_string()),
+    };
 
     if let Some(tool) = tool {
         let expected_name = tool
@@ -960,21 +971,23 @@ fn call_deepseek_chat_model(
             .and_then(|call| call.function)
             .and_then(|function| function.arguments)
             .filter(|content| !content.trim().is_empty())
+            .or_else(|| length_limited.then(String::new))
             .ok_or_else(|| {
                 format!(
                     "DeepSeek 响应缺少 {expected_name} 工具调用参数，未接受普通 message.content。"
                 )
             })?;
 
-        return Ok(ReviewModelInvocation { output, usage });
+        return Ok(ReviewModelInvocation { output, usage, finish_reason });
     }
 
     let output = message
         .content
         .filter(|content| !content.trim().is_empty())
+        .or_else(|| length_limited.then(String::new))
         .ok_or_else(|| "模型响应缺少 choices[0].message.content。".to_string())?;
 
-    Ok(ReviewModelInvocation { output, usage })
+    Ok(ReviewModelInvocation { output, usage, finish_reason })
 }
 
 #[cfg(test)]
@@ -1065,7 +1078,6 @@ fn build_model_user_content(request: &serde_json::Value) -> Result<serde_json::V
         .as_object_mut()
         .and_then(|object| object.remove("pdfEvidenceImages"))
         .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-    let mut page_image_count = 0;
     let mut embedded_image_count = 0;
     let selected_images = images
         .as_array()
@@ -1094,10 +1106,7 @@ fn build_model_user_content(request: &serde_json::Value) -> Result<serde_json::V
                 return false;
             }
             match kind {
-                Some("page") if page_image_count < 8 => {
-                    page_image_count += 1;
-                    true
-                }
+                Some("page") => true,
                 Some("embedded") if embedded_image_count < 8 => {
                     embedded_image_count += 1;
                     true
@@ -5411,6 +5420,21 @@ mod tests {
     }
 
     #[test]
+    fn sends_all_thirteen_pdf_page_images_to_the_model() {
+        let images = (1..=13).map(|page| serde_json::json!({
+            "sourceId": "src-pdf",
+            "page": page,
+            "assetId": format!("pdf-page-src-pdf-page-{page}"),
+            "kind": "page",
+            "imageDataUrl": "data:image/png;base64,aW1hZ2U=",
+        })).collect::<Vec<_>>();
+        let content = build_model_user_content(&serde_json::json!({ "pdfEvidenceImages": images })).unwrap();
+        let blocks = content.as_array().unwrap();
+        assert_eq!(blocks.len(), 14);
+        assert!(blocks[0]["text"].as_str().unwrap().contains("pdf-page-src-pdf-page-13"));
+    }
+
+    #[test]
     fn sends_page_and_embedded_pdf_images_with_matching_metadata() {
         let images = (0..16)
             .map(|index| {
@@ -5714,8 +5738,52 @@ mod tests {
     }
 
     #[test]
+    fn preserves_empty_length_limited_model_responses_for_protocol_repair() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for (finish_reason, message) in [
+            ("length", serde_json::json!({ "tool_calls": [] })),
+            ("length", serde_json::Value::Null),
+            ("length", serde_json::json!({ "tool_calls": [{
+                "type": "function", "function": { "name": "submit_review_plan", "arguments": "" }
+            }] })),
+            ("tool_calls", serde_json::json!({ "tool_calls": [] })),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                let body = serde_json::json!({
+                    "choices": [{ "finish_reason": finish_reason, "message": message }],
+                    "usage": { "completion_tokens": 10_000 }
+                }).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            });
+            let result = call_deepseek_chat_model(
+                &format!("http://{address}"), "test-key", "deepseek-flash", "system",
+                &serde_json::json!({}), Some(10_000), None,
+                Some(&serde_json::json!({ "function": { "name": "submit_review_plan" } })),
+            );
+            server.join().unwrap();
+            if finish_reason == "length" {
+                let invocation = result.unwrap();
+                assert!(invocation.output.is_empty());
+                assert_eq!(invocation.finish_reason.as_deref(), Some("length"));
+                assert_eq!(invocation.usage.unwrap().completion_tokens, 10_000);
+            } else {
+                assert!(result.unwrap_err().contains("工具调用参数"));
+            }
+        }
+    }
+
+    #[test]
     fn preserves_model_usage_and_reasoning_tokens_in_the_bridge_envelope() {
         let response: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
+            "choices": [{"finish_reason": "length"}],
             "usage": {
                 "prompt_tokens": 120,
                 "completion_tokens": 90,
@@ -5732,6 +5800,7 @@ mod tests {
         let envelope = ReviewModelInvocation {
             output: "{}".to_string(),
             usage: Some(usage),
+            finish_reason: response.choices.unwrap().remove(0).finish_reason,
         };
         let payload = serde_json::to_value(envelope).unwrap();
 
@@ -5739,6 +5808,7 @@ mod tests {
         assert_eq!(payload["usage"]["promptCacheHitTokens"], 80);
         assert_eq!(payload["usage"]["promptCacheMissTokens"], 40);
         assert_eq!(payload["usage"]["reasoningTokens"], 60);
+        assert_eq!(payload["finishReason"], "length");
     }
 
     #[test]
@@ -6940,7 +7010,9 @@ mod tests {
         let extracted = extract_pdf_text(PdfExtractPayload { file_name, bytes }).unwrap();
         let pages = extracted.pdf_evidence.as_ref().unwrap().pages.as_slice();
 
-        assert_eq!(pages.len(), 7);
+        let expected_pages = std::env::var("LIFEMIND_PDF_EXPECTED_PAGES")
+            .ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(7);
+        assert_eq!(pages.len(), expected_pages);
         assert!(pages.iter().all(|page| page.image_review_required));
         assert!(pages.iter().all(|page| page.image_data_url.is_some()));
         assert_eq!(extracted.pdf_text_layer_low_quality, Some(true));
@@ -6951,6 +7023,9 @@ mod tests {
             pages.len()
         );
         assert!(!extracted.content.trim().is_empty());
+        if let Ok(output_path) = std::env::var("LIFEMIND_PDF_PROBE_OUTPUT") {
+            fs::write(output_path, serde_json::to_vec(&extracted).unwrap()).unwrap();
+        }
     }
 
     #[cfg(target_os = "macos")]

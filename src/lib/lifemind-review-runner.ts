@@ -73,6 +73,7 @@ export type ReviewModelUsage = {
 export type ReviewModelInvocation = {
   output: string;
   usage?: ReviewModelUsage;
+  finishReason?: string;
 };
 
 export type ReviewBillingPeriod = "peak" | "off-peak";
@@ -126,6 +127,10 @@ export type ReviewDiagnosticEvent = {
     sourceCount: number;
     toolChoice: string;
     thinking: "disabled";
+    maxOutputTokens?: number;
+    completionTokens?: number;
+    finishReason?: string;
+    pdfPages?: Array<{ sourceId: string; totalPages: number; imagePagesSent: number[]; imagePagesOmitted: number[] }>;
     sourceStructure: Array<{
       sourceId: string;
       lineCount: number;
@@ -384,6 +389,7 @@ export type ReviewSkillRunResult = {
 
 type OpenAICompatibleResponse = {
   choices?: Array<{
+    finish_reason?: string;
     message?: {
       content?: string;
       tool_calls?: Array<{
@@ -596,7 +602,7 @@ async function callExternalReviewSkillUntilValid(
   const firstResponse = await callExternalReviewSkill(request, config);
   usages[firstAttempt] = firstResponse.usage;
   const firstRawOutput = firstResponse.output;
-  const firstParsed = parseReviewAnalysisPlan(firstRawOutput, sources, parseOptions);
+  const firstParsed = parseReviewModelResponse(firstResponse, sources, parseOptions);
 
   if (firstParsed.ok) {
     return {
@@ -608,7 +614,7 @@ async function callExternalReviewSkillUntilValid(
     };
   }
 
-  await reportReviewValidationFailure(config, request, firstParsed.errors, firstRawOutput, 1);
+  await reportReviewValidationFailure(config, request, firstParsed.errors, firstResponse, 1);
 
   const syntaxFailure = isJsonSyntaxValidationFailure(firstParsed.errors);
   const repairRequest = createReviewAnalysisRequest(sources, request.vaultContext, {
@@ -621,21 +627,14 @@ async function callExternalReviewSkillUntilValid(
     },
   });
   const repairAttempt = usages.push(undefined) - 1;
-  const repairedResponse = await callExternalReviewSkill(
-    repairRequest,
-    syntaxFailure
-      ? {
-          ...config,
-          maxOutputTokens:
-            config.maxOutputTokens === undefined
-              ? DEFAULT_REPAIR_MAX_OUTPUT_TOKENS
-              : Math.max(config.maxOutputTokens, DEFAULT_REPAIR_MAX_OUTPUT_TOKENS),
-        }
-      : config,
-  );
+  const repairConfig = syntaxFailure ? {
+    ...config,
+    maxOutputTokens: Math.max(normalizeMaxOutputTokens(config.maxOutputTokens, request) * 2, DEFAULT_REPAIR_MAX_OUTPUT_TOKENS),
+  } : config;
+  const repairedResponse = await callExternalReviewSkill(repairRequest, repairConfig);
   usages[repairAttempt] = repairedResponse.usage;
   const repairedRawOutput = repairedResponse.output;
-  const repairedParsed = parseReviewAnalysisPlan(repairedRawOutput, sources, {
+  const repairedParsed = parseReviewModelResponse(repairedResponse, sources, {
     noteDivision: repairRequest.reviewSettings?.noteDivision,
     enforceStackHints: true,
     externalReferenceTitles: [
@@ -655,7 +654,7 @@ async function callExternalReviewSkillUntilValid(
   });
 
   if (!repairedParsed.ok) {
-    await reportReviewValidationFailure(config, repairRequest, repairedParsed.errors, repairedRawOutput, 2);
+    await reportReviewValidationFailure(repairConfig, repairRequest, repairedParsed.errors, repairedResponse, 2);
     const details = repairedParsed.errors.map((error) => `${error.path} ${error.message}`).join("；");
     throw new Error(`模型输出经一次协议修复仍未通过 Skill 校验：${details}`);
   }
@@ -761,7 +760,7 @@ async function callExternalReviewSkill(
         apiFormat,
         systemPrompt,
         request,
-        maxOutputTokens: normalizeMaxOutputTokens(config.maxOutputTokens, request.reviewMode),
+        maxOutputTokens: normalizeMaxOutputTokens(config.maxOutputTokens, request),
         tool: deepSeekReviewTool,
       }),
     );
@@ -772,7 +771,7 @@ async function callExternalReviewSkill(
   }
 
   const fetcher = config.fetcher ?? fetch;
-  const maxOutputTokens = normalizeMaxOutputTokens(config.maxOutputTokens, request.reviewMode);
+  const maxOutputTokens = normalizeMaxOutputTokens(config.maxOutputTokens, request);
   const response = await fetcher(buildChatCompletionsUrl(baseUrl), {
     method: "POST",
     headers: {
@@ -815,6 +814,7 @@ async function callExternalReviewSkill(
   return {
     output: extractDeepSeekToolArguments(payload, deepSeekReviewTool.function.name),
     usage: normalizeOpenAICompatibleUsage(payload?.usage),
+    finishReason: payload.choices?.[0]?.finish_reason,
   };
 }
 
@@ -869,10 +869,12 @@ function buildDeepSeekChatCompletionsUrl(trimmedBaseUrl: string) {
   }
 }
 
-function normalizeMaxOutputTokens(value: number | undefined, reviewMode?: ReviewAnalysisRequest["reviewMode"]) {
+function normalizeMaxOutputTokens(value: number | undefined, request: ReviewAnalysisRequest) {
   if (!Number.isFinite(value)) {
-    if (reviewMode === "repair-pass") return DEFAULT_REPAIR_MAX_OUTPUT_TOKENS;
-    return reviewMode === "draft-pass" ? DEFAULT_DRAFT_MAX_OUTPUT_TOKENS : DEFAULT_FINAL_MAX_OUTPUT_TOKENS;
+    const baseline = request.reviewMode === "repair-pass" ? DEFAULT_REPAIR_MAX_OUTPUT_TOKENS
+      : request.reviewMode === "draft-pass" ? DEFAULT_DRAFT_MAX_OUTPUT_TOKENS : DEFAULT_FINAL_MAX_OUTPUT_TOKENS;
+    const pageCount = (request.pdfPageManifest ?? []).reduce((sum, manifest) => sum + manifest.pages.length, 0);
+    return Math.min(384_000, Math.max(baseline, pageCount * 3_000));
   }
 
   return Math.min(384_000, Math.max(512, Math.floor(value as number)));
@@ -905,14 +907,28 @@ function buildRepairPreviousOutput(rawOutput: string, syntaxFailure: boolean) {
 function normalizeModelInvocation(value: string | ReviewModelInvocation): ReviewModelInvocation {
   if (typeof value === "string") return { output: value };
 
-  if (!value || typeof value.output !== "string" || !value.output.trim()) {
+  if (!value || typeof value.output !== "string" || (!value.output.trim() && value.finishReason !== "length")) {
     throw new Error("模型调用器返回了空的审理结果。");
   }
 
   return {
     output: value.output,
     usage: value.usage ? normalizeReviewModelUsage(value.usage) : undefined,
+    finishReason: value.finishReason,
   };
+}
+
+function parseReviewModelResponse(
+  response: ReviewModelInvocation,
+  sources: IntakeSource[],
+  options: Parameters<typeof parseReviewAnalysisPlan>[2],
+): ReturnType<typeof parseReviewAnalysisPlan> {
+  if (response.finishReason === "length") {
+    return { ok: false, output: null, errors: [{
+      path: "$", message: "模型输出达到 token 上限（finish_reason=length），JSON 或内容可能被截断；必须重新生成完整结果。",
+    }] };
+  }
+  return parseReviewAnalysisPlan(response.output, sources, options);
 }
 
 function normalizeOpenAICompatibleUsage(
@@ -994,6 +1010,7 @@ function extractDeepSeekToolArguments(payload: OpenAICompatibleResponse, expecte
   const argumentsText = toolCall?.function?.arguments?.trim();
 
   if (!argumentsText) {
+    if (payload.choices?.[0]?.finish_reason === "length") return "";
     throw new Error(`DeepSeek 响应缺少 ${expectedToolName} 工具调用参数，未接受普通 message.content。`);
   }
 
@@ -1004,10 +1021,11 @@ async function reportReviewValidationFailure(
   config: ReviewSkillRunnerConfig,
   request: ReviewAnalysisRequest,
   errors: Array<{ path: string; message: string }>,
-  rawOutput: string,
+  response: ReviewModelInvocation,
   attempt: number,
 ) {
   if (!config.diagnosticLogger) return;
+  const rawOutput = response.output;
 
   try {
     await config.diagnosticLogger({
@@ -1016,7 +1034,15 @@ async function reportReviewValidationFailure(
       stage: "skill-validation",
       attempt,
       responseLength: rawOutput.length,
-      requestSummary: buildReviewDiagnosticRequestSummary(config, request),
+      requestSummary: {
+        ...buildReviewDiagnosticRequestSummary(config, request),
+        maxOutputTokens: normalizeMaxOutputTokens(config.maxOutputTokens, request),
+        ...(response.usage ? { completionTokens: response.usage.completionTokens } : {}),
+        ...(response.finishReason ? { finishReason: response.finishReason } : {}),
+        pdfPages: (request.pdfPageManifest ?? []).map(({ sourceId, totalPages, imagePagesSent, imagePagesOmitted }) => ({
+          sourceId, totalPages, imagePagesSent, imagePagesOmitted,
+        })),
+      },
       rawOutputPreview: rawOutput.trim().slice(0, 800),
       errors,
     });

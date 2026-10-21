@@ -408,7 +408,7 @@ export function createReviewAnalysisRequest(
       })),
   );
   const pdfEvidenceImages = [
-    ...pageImageCandidates.slice(0, 8),
+    ...pageImageCandidates,
     ...embeddedImageCandidates.slice(0, 8),
   ];
   const pdfPageManifest = sources.flatMap((source) => {
@@ -497,10 +497,11 @@ export function createReviewAnalysisRequest(
       "既有 Vault 笔记只用于关系判断和复用，不要因为相似旧笔记就把新知识塞进错误分支。",
       "旧协议 path 只能是技术栈根目录下的相对目录数组；新协议不填写 path。不要把型号、芯片、模块名当作默认父目录。",
       ...(options.reviewSettings ? buildReviewPreferenceConstraints(options.reviewSettings) : ["拆分依据是知识内容和用途，不是每个短句或命令；少量材料通常生成 2-4 个 sections，最多 5 个。"]),
+      "少量材料的字数与篇数限制不适用于依靠页面图像审理的 PDF；占位说明不是 PDF 正文，按所有页面的真实知识内容划分笔记，不要套用 5/8 个分段上限，也不要为减少篇数省略公式、推导或例题。",
       "优先生成有独立主题和充分正文的分支段；只有原文有独立背景或定义时才生成总览段。不要为了概括本批次而新增重复汇总，parentId 只用于表达真实的父子结构，relations 用于表达有证据的额外语义关系。",
       "若 reviewMode 是 final-pass，必须基于原文、vaultContext 和 previousAnalysisPlan 重新审校，不要机械复读草案。",
       "旧协议 path 最多三层相对目录；新协议的 placement 必须选择 vaultIndex 节点，不能包含页面提取噪声或泛化桶名。",
-      "若存在 protocolRepair，这是协议修复请求：优先保留上一次的知识判断，只修复列出的字段、类型和结构问题；如果 previousOutput 不完整或损坏，忽略其损坏部分并基于原始 sources 重新输出一个完整、紧凑的分析计划，不要逐字复述整篇 PDF。",
+      "若存在 protocolRepair，这是协议修复请求：优先保留上一次的知识判断，只修复列出的字段、类型和结构问题；如果 previousOutput 不完整或损坏，忽略其损坏部分并基于原始 sources 重新输出完整、结构紧凑的分析计划；减少重复元数据，不省略已确认的知识、公式、推导或例题。",
       "关系必须有 evidence 和 confidence；不确定的关系放 uncertain，不要编造。",
       ...buildPdfQualityConstraints(sources),
     ],
@@ -2356,6 +2357,9 @@ function validateAnalysisGranularityPolicy(
   errors: ReviewSkillValidationError[],
   noteDivision?: ReviewGenerationPreferences["noteDivision"],
 ) {
+  // Visual PDFs may have only a short placeholder in content. Its length says
+  // nothing about the material in the page images.
+  if (hasVisualPdfContent(sources)) return;
   const totalContentLength = sources.reduce((sum, source) => sum + source.content.trim().length, 0);
 
   const limit = noteDivision === "fine" ? 8 : 5;
@@ -2365,6 +2369,11 @@ function validateAnalysisGranularityPolicy(
     path: "$.sections",
     message: `少量输入不要过度拆分：2000 字以内最多生成 ${limit} 个知识分段。`,
   });
+}
+
+function hasVisualPdfContent(sources: IntakeSource[]) {
+  return sources.some((source) => source.type === "pdf" &&
+    source.pdfEvidence?.pages.some((page) => page.imageReviewRequired));
 }
 
 export function validateReviewSkillOutput(
@@ -2498,6 +2507,7 @@ function validateNoteGranularityPolicy(
   sources: IntakeSource[],
   errors: ReviewSkillValidationError[],
 ) {
+  if (hasVisualPdfContent(sources)) return;
   const totalContentLength = sources.reduce((sum, source) => sum + source.content.trim().length, 0);
 
   if (totalContentLength > 2000 || notes.length <= 5) return;

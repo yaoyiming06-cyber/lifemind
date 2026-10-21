@@ -2547,12 +2547,13 @@ async function invokeReviewSkillModel(payload: OpenAICompatibleModelRequest<unkn
   }
 
   try {
-    const parsed = JSON.parse(response) as { output?: unknown; usage?: unknown };
+    const parsed = JSON.parse(response) as { output?: unknown; usage?: unknown; finishReason?: string };
 
     if (typeof parsed.output === "string") {
       return {
         output: parsed.output,
         usage: parsed.usage as ReviewModelInvocation["usage"],
+        finishReason: parsed.finishReason,
       };
     }
   } catch {

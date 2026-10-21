@@ -7,8 +7,9 @@ import {
   summarizeReviewUsage,
   type OpenAICompatibleModelRequest,
   type ReviewModelUsage,
+  type ReviewDiagnosticEvent,
 } from "./lifemind-review-runner";
-import { buildVaultKnowledgeIndex, buildVaultWriteFiles, createReviewBatchFromAnalysisPlan, type IntakeSource } from "./lifemind-core";
+import { buildVaultKnowledgeIndex, buildVaultWriteFiles, createReviewAnalysisRequest, createReviewBatchFromAnalysisPlan, parseReviewAnalysisPlan, type IntakeSource } from "./lifemind-core";
 
 const source = {
   id: "cost-test-source",
@@ -99,6 +100,149 @@ function responseFor(
     { status: 200, headers: { "Content-Type": "application/json" } },
   );
 }
+
+function scannedPdfFixture(pageCount = 13) {
+  const pdfSource: IntakeSource = {
+    ...source,
+    title: "通信原理",
+    stackHint: "通信原理",
+    type: "pdf",
+    content: "【PDF 页面视觉证据】\n文本层不可用，请审理页面图像。",
+    pdfEvidence: {
+      pages: Array.from({ length: pageCount }, (_, index) => ({
+        page: index + 1,
+        imageWidth: 1600,
+        imageHeight: 2200,
+        imageReviewRequired: true,
+        imageDataUrl: "data:image/jpeg;base64,aW1hZ2U=",
+        evidence: [],
+      })),
+    },
+  };
+  const plan = createPlan(pdfSource);
+  plan.stackDecisions[0].name = "通信原理";
+  plan.sections = ["信息量", "信道", "调幅", "单边带", "残留边带", "角度调制"].map((title, index) => ({
+    ...plan.sections[0],
+    id: `communication-topic-${index + 1}`,
+    title,
+    role: "基本原理",
+    path: ["通信原理", title],
+    body: `${title}的定义、性质和推导过程。`,
+  }));
+  plan.pageCoverage = pdfSource.pdfEvidence!.pages.map(({ page }) => ({
+    sourceId: pdfSource.id,
+    page,
+    status: "covered",
+    sectionIds: [plan.sections[Math.min(page - 1, 5)].id],
+    evidenceIds: [`pdf-page-${pdfSource.id}-page-${page}`],
+    summary: `第 ${page} 页的知识与公式已覆盖。`,
+  }));
+  return { pdfSource, plan };
+}
+
+describe("scanned PDF review regression", () => {
+  it("sends all 13 scanned pages instead of omitting pages 9 through 13", () => {
+    const { pdfSource } = scannedPdfFixture();
+    const request = createReviewAnalysisRequest([pdfSource]);
+    expect(request.pdfPageManifest?.[0].imagePagesOmitted).toEqual([]);
+    expect(request.pdfEvidenceImages?.filter((image) => image.kind === "page")).toHaveLength(13);
+  });
+
+  it("does not treat a 13-page visual PDF placeholder as a short text input", () => {
+    const { pdfSource, plan } = scannedPdfFixture();
+    const parsed = parseReviewAnalysisPlan(JSON.stringify(plan), [pdfSource], {
+      allowedPdfImageEvidence: pdfSource.pdfEvidence!.pages.map(({ page }) => ({
+        sourceId: pdfSource.id, page, assetId: `pdf-page-${pdfSource.id}-page-${page}`, kind: "page",
+      })),
+    });
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.ok).toBe(true);
+  });
+
+  it("budgets enough output for a formula-heavy PDF before the first attempt", async () => {
+    const { pdfSource, plan } = scannedPdfFixture();
+    const requests: Array<OpenAICompatibleModelRequest> = [];
+    const result = await runReviewSkill([pdfSource], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      modelInvoker: async (payload) => {
+        requests.push(payload);
+        const output = JSON.stringify(plan);
+        return (payload.maxOutputTokens ?? 0) < 24_000 ? output.slice(0, -100) : output;
+      },
+    });
+    expect(requests).toHaveLength(1);
+    expect(result.batch.notes).toHaveLength(6);
+    expect(result.batch.notes.every((note) => note.markdown.includes("推导过程"))).toBe(true);
+  });
+
+  it("retries a length-limited response even if its JSON parses, and records its output budget", async () => {
+    const events: ReviewDiagnosticEvent[] = [];
+    const budgets: number[] = [];
+    const result = await runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      diagnosticLogger: (event) => { events.push(event); },
+      fetcher: async (_input, init) => {
+        budgets.push(JSON.parse(String(init?.body)).max_tokens);
+        const payload = await responseFor({ completion_tokens: budgets[budgets.length - 1] }).json();
+        payload.choices[0].finish_reason = budgets.length === 1 ? "length" : "tool_calls";
+        return Response.json(payload);
+      },
+    });
+    expect(budgets).toHaveLength(2);
+    expect(budgets[1]).toBeGreaterThan(budgets[0]);
+    expect(events[0].requestSummary).toMatchObject({
+      finishReason: "length", maxOutputTokens: 10_000, completionTokens: 10_000,
+    });
+    expect(result.usage?.requestCount).toBe(2);
+  });
+
+  it.each([
+    { label: "missing message", choice: {} },
+    { label: "missing tool call", choice: { message: { tool_calls: [] } } },
+    { label: "empty tool arguments", choice: { message: { tool_calls: [{ type: "function", function: { name: "submit_review_plan", arguments: "" } }] } } },
+  ])("repairs length-limited responses with $label", async ({ choice }) => {
+    const events: ReviewDiagnosticEvent[] = [];
+    const budgets: number[] = [];
+    const result = await runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      diagnosticLogger: (event) => { events.push(event); },
+      fetcher: async (_input, init) => {
+        budgets.push(JSON.parse(String(init?.body)).max_tokens);
+        return budgets.length === 1
+          ? Response.json({ choices: [{ ...choice, finish_reason: "length" }], usage: { completion_tokens: 10_000 } })
+          : responseFor({ completion_tokens: 300 });
+      },
+    });
+    expect(budgets).toEqual([10_000, 20_000]);
+    expect(events[0]).toMatchObject({ responseLength: 0, requestSummary: { finishReason: "length", completionTokens: 10_000 } });
+    expect(result.batch.notes).toHaveLength(1);
+    expect(result.usage?.requestCount).toBe(2);
+  });
+
+  it("repairs empty length-limited envelopes returned by the desktop bridge", async () => {
+    let calls = 0;
+    const result = await runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      modelInvoker: async () => ++calls === 1
+        ? { output: "", finishReason: "length" }
+        : { output: JSON.stringify(createPlan()), finishReason: "tool_calls" },
+    });
+    expect(calls).toBe(2);
+    expect(result.batch.notes).toHaveLength(1);
+  });
+
+  it("rejects missing tool parameters when the model did not report length truncation", async () => {
+    let calls = 0;
+    await expect(runReviewSkill([source], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      fetcher: async () => {
+        calls += 1;
+        return Response.json({ choices: [{ message: { content: JSON.stringify(createPlan()) }, finish_reason: "stop" }] });
+      },
+    })).rejects.toThrow("工具调用参数");
+    expect(calls).toBe(1);
+  });
+});
 
 describe("review settings", () => {
   const settings = { noteDivision: "auto" as const, findRelations: true, qualityReviews: 1 as const, signature: "" };
