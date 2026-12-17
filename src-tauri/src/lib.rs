@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet},
@@ -904,6 +904,9 @@ fn call_deepseek_chat_model(
         requested_reasoning_effort,
         tool,
     )?;
+    let request_body = serde_json::to_vec(&chat_request)
+        .map_err(|error| format!("无法序列化模型请求：{error}"))?;
+    let request_body_bytes = request_body.len();
     let url = build_chat_completions_url(base_url);
     let client = model_http_client()?;
     let model_response = read_model_response_with_retry(
@@ -913,11 +916,13 @@ fn call_deepseek_chat_model(
                 .bearer_auth(api_key)
                 .header(ACCEPT, "application/json")
                 .header(ACCEPT_ENCODING, MODEL_ACCEPT_ENCODING)
-                .json(&chat_request)
+                .header(CONTENT_TYPE, "application/json")
+                .body(request_body.clone())
                 .send()
         },
         "DeepSeek Strict Tool Call",
         &url,
+        Some(request_body_bytes),
     )?;
     let status = model_response.status;
     let response_text = model_response.text;
@@ -1078,7 +1083,6 @@ fn build_model_user_content(request: &serde_json::Value) -> Result<serde_json::V
         .as_object_mut()
         .and_then(|object| object.remove("pdfEvidenceImages"))
         .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-    let mut embedded_image_count = 0;
     let selected_images = images
         .as_array()
         .ok_or_else(|| "pdfEvidenceImages 必须是数组。".to_string())?
@@ -1106,11 +1110,7 @@ fn build_model_user_content(request: &serde_json::Value) -> Result<serde_json::V
                 return false;
             }
             match kind {
-                Some("page") => true,
-                Some("embedded") if embedded_image_count < 8 => {
-                    embedded_image_count += 1;
-                    true
-                }
+                Some("page" | "embedded") => true,
                 _ => false,
             }
         })
@@ -1188,7 +1188,6 @@ fn is_allowed_pdf_image_data_url(value: &str) -> bool {
             })
 }
 
-#[cfg(any(not(target_os = "macos"), all(test, target_os = "macos")))]
 fn pdf_png_data_url(png: &[u8]) -> Option<String> {
     let value = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png));
     is_allowed_pdf_image_data_url(&value).then_some(value)
@@ -2984,7 +2983,7 @@ fn extract_pdf_embedded_images(pdf_bytes: &[u8]) -> Vec<PdfEmbeddedImageResponse
                         continue;
                     }
                     let Some((image_width, image_height, image_data_url)) =
-                        encode_pdf_image(stream)
+                        encode_pdf_image(&document, stream)
                     else {
                         continue;
                     };
@@ -3081,13 +3080,29 @@ fn pdf_page_display_box(document: &lopdf::Document, page_id: lopdf::ObjectId) ->
     None
 }
 
-fn encode_pdf_image(stream: &lopdf::Stream) -> Option<(u32, u32, String)> {
+fn encode_pdf_image(
+    document: &lopdf::Document,
+    stream: &lopdf::Stream,
+) -> Option<(u32, u32, String)> {
     use lopdf::Object;
 
     let image_width = u32::try_from(stream.dict.get(b"Width").ok()?.as_i64().ok()?).ok()?;
     let image_height = u32::try_from(stream.dict.get(b"Height").ok()?.as_i64().ok()?).ok()?;
     if image_width == 0 || image_height == 0 || image_width > 10_000 || image_height > 10_000 {
         return None;
+    }
+
+    let color_space = stream.dict.get_deref(b"ColorSpace", document).ok();
+    if color_space
+        .and_then(|value| value.as_name().ok())
+        .is_none_or(|name| name != b"DeviceRGB" && name != b"DeviceGray")
+        || stream.dict.has(b"SMask")
+        || stream.dict.has(b"Mask")
+        || stream.dict.has(b"Decode")
+    {
+        // Let the PDF renderer apply ICC profiles, channel conversion and masks.
+        // Relabelling ICC samples as RGB would corrupt grayscale/CMYK figures.
+        return render_pdf_embedded_image(document, stream, image_width, image_height);
     }
 
     let filters = match stream.dict.get(b"Filter") {
@@ -3161,6 +3176,76 @@ fn encode_pdf_image(stream: &lopdf::Stream) -> Option<(u32, u32, String)> {
         image_width,
         image_height,
         format!("data:image/png;base64,{}", BASE64_STANDARD.encode(encoded)),
+    ))
+}
+
+fn render_pdf_embedded_image(
+    document: &lopdf::Document,
+    image: &lopdf::Stream,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, String)> {
+    use hayro::{
+        hayro_interpret::InterpreterSettings, hayro_syntax::Pdf, RenderCache, RenderSettings,
+    };
+    use lopdf::{dictionary, Stream};
+    use std::sync::Arc;
+
+    if width.checked_mul(height)?.checked_mul(4)? > 64 * 1024 * 1024 {
+        return None;
+    }
+    // Isolate the image, retaining referenced profiles and masks. The original
+    // page is never rasterized into a note asset, so surrounding text stays out.
+    let mut isolated = document.clone();
+    isolated.trailer = lopdf::Dictionary::new();
+    let pages_id = isolated.new_object_id();
+    let image_id = isolated.add_object(image.clone());
+    let content_id = isolated.add_object(Stream::new(
+        lopdf::Dictionary::new(),
+        format!("q {width} 0 0 {height} 0 0 cm /Figure Do Q").into_bytes(),
+    ));
+    let page_id = isolated.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), width.into(), height.into()],
+        "Resources" => dictionary! { "XObject" => dictionary! { "Figure" => image_id } },
+        "Contents" => content_id,
+    });
+    isolated.set_object(
+        pages_id,
+        dictionary! {
+            "Type" => "Pages", "Count" => 1, "Kids" => vec![page_id.into()],
+        },
+    );
+    let catalog_id = isolated.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    isolated.trailer.set("Root", catalog_id);
+    isolated.prune_objects();
+    let mut bytes = Vec::new();
+    isolated.save_to(&mut bytes).ok()?;
+
+    let pdf = Pdf::new(Arc::new(bytes)).ok()?;
+    let page = pdf.pages().first()?;
+    let cache = RenderCache::new();
+    // Keep intrinsic resolution for normal figures; bound unusually large ones.
+    let scale = (2400.0 / width.max(height) as f32).min(1.0);
+    let output_width = (width as f32 * scale).round().max(1.0) as u16;
+    let output_height = (height as f32 * scale).round().max(1.0) as u16;
+    let pixmap = hayro::render(
+        page,
+        &cache,
+        &InterpreterSettings::default(),
+        &RenderSettings {
+            x_scale: scale,
+            y_scale: scale,
+            width: Some(output_width),
+            height: Some(output_height),
+            ..Default::default()
+        },
+    );
+    let png = pixmap.into_png().ok()?;
+    Some((
+        u32::from(output_width),
+        u32::from(output_height),
+        pdf_png_data_url(&png)?,
     ))
 }
 
@@ -4598,6 +4683,7 @@ fn read_model_response_with_retry<F>(
     mut send: F,
     provider: &str,
     url: &str,
+    request_body_bytes: Option<usize>,
 ) -> Result<ModelResponseText, String>
 where
     F: FnMut() -> Result<reqwest::blocking::Response, reqwest::Error>,
@@ -4608,16 +4694,20 @@ where
         let response = match send() {
             Ok(response) => response,
             Err(error) => {
-                last_error = format!("模型请求发送失败：{error}");
+                last_error = format_model_request_send_error(
+                    error,
+                    provider,
+                    url,
+                    attempt,
+                    request_body_bytes,
+                );
 
                 if attempt < MODEL_RESPONSE_READ_ATTEMPTS {
                     thread::sleep(model_response_retry_delay(attempt));
                     continue;
                 }
 
-                return Err(format!(
-                    "{last_error}；提供商：{provider}；请求地址：{url}；尝试次数：{attempt}"
-                ));
+                return Err(last_error);
             }
         };
 
@@ -4655,7 +4745,7 @@ where
 }
 
 fn model_response_retry_delay(attempt: usize) -> Duration {
-    Duration::from_millis(250 * attempt as u64)
+    Duration::from_secs(attempt as u64)
 }
 
 fn response_content_encoding(response: &reqwest::blocking::Response) -> Option<String> {
@@ -4688,6 +4778,31 @@ fn format_model_response_read_error(
     let length = content_length
         .map(|value| value.to_string())
         .unwrap_or_else(|| "未声明".to_string());
+    let chain = format_error_chain(&error);
+
+    format!(
+        "无法读取模型响应：{error}；HTTP 状态：{status}；HTTP 版本：{version:?}；响应编码：{encoding}；声明长度：{length}；错误链：{chain}；第 {attempt}/{MODEL_RESPONSE_READ_ATTEMPTS} 次尝试"
+    )
+}
+
+fn format_model_request_send_error(
+    error: reqwest::Error,
+    provider: &str,
+    url: &str,
+    attempt: usize,
+    request_body_bytes: Option<usize>,
+) -> String {
+    let request_size = request_body_bytes
+        .map(|bytes| bytes.to_string())
+        .unwrap_or_else(|| "未记录".to_string());
+
+    format!(
+        "模型请求发送失败：错误链：{}；请求体大小：{request_size} 字节；提供商：{provider}；请求地址：{url}；第 {attempt}/{MODEL_RESPONSE_READ_ATTEMPTS} 次尝试",
+        format_error_chain(&error)
+    )
+}
+
+fn format_error_chain(error: &(dyn Error + 'static)) -> String {
     let mut chain = error.to_string();
     let mut source = error.source();
 
@@ -4697,9 +4812,7 @@ fn format_model_response_read_error(
         source = cause.source();
     }
 
-    format!(
-        "无法读取模型响应：{error}；HTTP 状态：{status}；HTTP 版本：{version:?}；响应编码：{encoding}；声明长度：{length}；错误链：{chain}；第 {attempt}/{MODEL_RESPONSE_READ_ATTEMPTS} 次尝试"
-    )
+    chain
 }
 
 fn truncate_for_error(value: &str) -> String {
@@ -5436,11 +5549,11 @@ mod tests {
 
     #[test]
     fn sends_page_and_embedded_pdf_images_with_matching_metadata() {
-        let images = (0..16)
+        let images = (0..35)
             .map(|index| {
                 serde_json::json!({
                     "sourceId": "src-pdf",
-                    "page": index / 8 + 1,
+                    "page": if index < 8 { index + 1 } else { (index - 8) / 3 + 4 },
                     "assetId": format!("pdf-asset-{index}"),
                     "kind": if index < 8 { "page" } else { "embedded" },
                     "x": 0.125,
@@ -5456,8 +5569,8 @@ mod tests {
         let blocks = content.as_array().unwrap();
         let request_context = blocks[0]["text"].as_str().unwrap();
 
-        assert_eq!(blocks.len(), 17);
-        assert!(request_context.contains("pdf-asset-8"));
+        assert_eq!(blocks.len(), 36);
+        assert!(request_context.contains("pdf-asset-34"));
         assert!(request_context.contains("PDF 内嵌图片"));
         assert!(request_context.contains("x=0.125"));
         assert!(request_context.contains("y=0.25"));
@@ -5467,6 +5580,63 @@ mod tests {
             blocks[9]["image_url"]["url"],
             "data:image/png;base64,aW1hZ2U="
         );
+    }
+
+    #[test]
+    fn extracts_images_with_icc_based_color_space() {
+        use lopdf::{dictionary, Document, Stream};
+
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let icc_profile_id = document.add_object(Stream::new(dictionary! { "N" => 3 }, Vec::new()));
+        let alpha_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 2, "Height" => 1,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+            },
+            vec![255, 128],
+        ));
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 2, "Height" => 1,
+                "ColorSpace" => vec![lopdf::Object::Name(b"ICCBased".to_vec()), icc_profile_id.into()],
+                "BitsPerComponent" => 8,
+                "SMask" => alpha_id,
+            },
+            vec![255, 0, 0, 0, 255, 0],
+        ));
+        let contents_id = document.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            b"2 0 0 1 0 0 cm /Image Do".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 20.into(), 10.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Image" => image_id } },
+            "Contents" => contents_id,
+        });
+        document.set_object(
+            pages_id,
+            dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![page_id.into()] },
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let images = extract_pdf_embedded_images(&bytes);
+        assert_eq!(images.len(), 1);
+        assert!(images[0]
+            .image_data_url
+            .starts_with("data:image/png;base64,"));
+        let png = BASE64_STANDARD
+            .decode(images[0].image_data_url.split_once(',').unwrap().1)
+            .unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(png));
+        let output = decoder.read_info().unwrap();
+        assert_eq!((output.info().width, output.info().height), (2, 1));
     }
 
     #[test]
@@ -5844,6 +6014,25 @@ mod tests {
     }
 
     #[test]
+    fn model_request_send_errors_preserve_the_underlying_connection_error() {
+        let client = model_http_client().unwrap();
+        let url = "http://127.0.0.1:1";
+        let error =
+            read_model_response_with_retry(|| client.get(url).send(), "测试模型", url, Some(1234))
+                .err()
+                .expect("a closed localhost port should fail");
+
+        assert!(error.contains("错误链："), "{error}");
+        assert!(error.contains("请求体大小：1234 字节"), "{error}");
+    }
+
+    #[test]
+    fn model_response_retry_delays_give_transient_failures_time_to_recover() {
+        assert_eq!(model_response_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(model_response_retry_delay(2), Duration::from_secs(2));
+    }
+
+    #[test]
     fn model_response_timeouts_allow_slow_pdf_reviews_without_unbounded_waiting() {
         assert!(model_request_timeout() >= Duration::from_secs(300));
         assert!(model_request_timeout() <= Duration::from_secs(900));
@@ -5888,7 +6077,8 @@ mod tests {
         let client = model_http_client().unwrap();
         let url = format!("http://{address}/model");
         let response =
-            read_model_response_with_retry(|| client.get(&url).send(), "测试模型", &url).unwrap();
+            read_model_response_with_retry(|| client.get(&url).send(), "测试模型", &url, None)
+                .unwrap();
 
         assert_eq!(response.status, reqwest::StatusCode::OK);
         assert_eq!(response.text, "{\"x\":\"ok\"}");

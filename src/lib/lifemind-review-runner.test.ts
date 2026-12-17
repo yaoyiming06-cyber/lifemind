@@ -141,6 +141,210 @@ function scannedPdfFixture(pageCount = 13) {
 }
 
 describe("scanned PDF review regression", () => {
+  function illustratedPdfFixture() {
+    const { pdfSource, plan } = scannedPdfFixture();
+    pdfSource.pdfEvidence!.images = Array.from({ length: 27 }, (_, index) => ({
+      assetId: `pdf-image-figure-${index + 1}`,
+      page: Math.min(13, Math.floor(index / 3) + 4),
+      imageWidth: 320, imageHeight: 180,
+      x: 0.1, y: 0.2, width: 0.5, height: 0.25,
+      imageDataUrl: "data:image/png;base64,aW1hZ2U=",
+    }));
+    const request = createReviewAnalysisRequest([pdfSource]);
+    return { pdfSource, plan, request };
+  }
+
+  it("sends every embedded figure alongside all PDF pages", () => {
+    const { request } = illustratedPdfFixture();
+    expect(request.pdfPageManifest?.[0].embeddedImagesOmitted).toEqual([]);
+    expect(request.pdfEvidenceImages?.filter((image) => image.kind === "embedded")).toHaveLength(27);
+    expect(request.pdfEvidenceImages).toHaveLength(40);
+  });
+
+  it("extracts only a nullable targetFolder from short pasted text and applies a valid Vault path", async () => {
+    const { pdfSource, plan } = scannedPdfFixture(2);
+    pdfSource.title = "Java 课程";
+    pdfSource.stackHint = "Java";
+    plan.stackDecisions[0].name = "Java";
+    const pastedSource: IntakeSource = {
+      id: "pasted-1", title: "Java基础：", type: "text", content: "Java基础：",
+    };
+    const folderRequests: OpenAICompatibleModelRequest[] = [];
+    const reviewRequests: OpenAICompatibleModelRequest[] = [];
+    const result = await runReviewSkill([pastedSource, pdfSource], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      settings: { noteDivision: "auto", findRelations: true, qualityReviews: 0, signature: "" },
+      vaultContext: {
+        roots: [{ name: "Java", noteCount: 0, paths: ["Java", "Java/Java基础", "Java/Java语法"] }],
+        notes: [],
+      },
+      targetFolderInvoker: async (payload) => {
+        folderRequests.push(payload);
+        return JSON.stringify({ targetFolder: "Java/Java基础" });
+      },
+      modelInvoker: async (payload) => {
+        reviewRequests.push(payload);
+        return JSON.stringify(plan);
+      },
+    });
+
+    expect(folderRequests).toHaveLength(1);
+    expect(folderRequests[0].tool?.function.name).toBe("extract_target_folder");
+    expect(Object.keys(folderRequests[0].request as object)).toEqual([
+      "pastedText", "stackHint", "uploadedFiles", "candidateFolders",
+    ]);
+    expect(reviewRequests[0].request.sources.map((item) => item.id)).toEqual([pdfSource.id]);
+    expect(result.batch.notes[0]?.path).toBe("Java / Java基础");
+    expect(result.batch.sources.map((item) => item.id)).toEqual([pdfSource.id]);
+  });
+
+  it("keeps short text as a source and counts usage when the target-folder model returns null", async () => {
+    const { pdfSource } = scannedPdfFixture(2);
+    const pastedSource: IntakeSource = {
+      id: "pasted-1", title: "Java 要点", type: "text", stackHint: "Java", content: "Java 要点",
+    };
+    const requests: OpenAICompatibleModelRequest[] = [];
+    const result = await runReviewSkill([pastedSource, pdfSource], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      settings: { noteDivision: "auto", findRelations: true, qualityReviews: 0, signature: "" },
+      vaultContext: { roots: [{ name: "Java", noteCount: 0, paths: ["Java"] }], notes: [] },
+      targetFolderInvoker: async () => ({
+        output: JSON.stringify({ targetFolder: null }),
+        usage: {
+          promptTokens: 10, completionTokens: 2, totalTokens: 12,
+          promptCacheHitTokens: 0, promptCacheMissTokens: 10, reasoningTokens: 0,
+        },
+      }),
+      modelInvoker: async (payload) => {
+        requests.push(payload);
+        return {
+          output: JSON.stringify({
+            ...scannedPdfFixture(2).plan,
+            stackDecisions: [
+              ...scannedPdfFixture(2).plan.stackDecisions,
+              { sourceId: pastedSource.id, name: "Java", confidence: "高", evidence: ["用户技术栈提示"] },
+            ],
+            sections: [
+              ...scannedPdfFixture(2).plan.sections,
+              {
+                ...scannedPdfFixture(2).plan.sections[0], id: "java-key-point", sourceId: pastedSource.id,
+                title: "Java 要点", body: "Java 要点。", path: ["Java", "Java要点"],
+              },
+            ],
+          }),
+          usage: {
+            promptTokens: 20, completionTokens: 8, totalTokens: 28,
+            promptCacheHitTokens: 0, promptCacheMissTokens: 20, reasoningTokens: 0,
+          },
+        };
+      },
+    });
+
+    expect(requests[0].request.sources.map((item) => item.id)).toContain(pastedSource.id);
+    expect(result.batch.notes.some((note) => note.sourceId === pastedSource.id)).toBe(true);
+    expect(result.usage).toMatchObject({ requestCount: 2, totalTokens: 40, usageAvailable: true });
+  });
+
+  it("reviews a mixed batch again for sources the first response omitted, then combines both plans", async () => {
+    const { pdfSource, plan: pdfPlan } = scannedPdfFixture(2);
+    const textSource: IntakeSource = {
+      id: "pasted-java-notes",
+      title: "Java基础",
+      type: "text",
+      stackHint: "Java",
+      content: "Java 构造方法用于初始化新创建的对象。",
+    };
+    const requests: OpenAICompatibleModelRequest[] = [];
+    const result = await runReviewSkill([pdfSource, textSource], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      settings: { noteDivision: "auto", findRelations: true, qualityReviews: 0, signature: "" },
+      modelInvoker: async (payload) => {
+        requests.push(payload);
+        if (requests.length === 1) return JSON.stringify(pdfPlan);
+        const targetedSource = payload.request.sources[0];
+        const targetedPlan = {
+          protocolVersion: "lifemind.review.v2",
+          stackDecisions: [{ sourceId: targetedSource.id, name: "Java", confidence: "高", evidence: ["用户技术栈提示"] }],
+          sections: [{
+            ...pdfPlan.sections[0],
+            id: "java-constructor",
+            sourceId: targetedSource.id,
+            title: "Java 构造方法",
+            role: "基本概念",
+            placement: { mode: "new-root", parentNodeId: null, branchName: null, targetNodeId: null },
+            body: "Java 构造方法用于初始化新创建的对象。",
+            evidence: ["Java 构造方法用于初始化新创建的对象。"],
+          }],
+          relations: [{
+            type: "前置知识",
+            sourceNodeId: "java-constructor",
+            targetNodeId: pdfPlan.sections[0].id,
+            evidence: "Java 构造方法知识可与通信原理中的编程基础建立联系。",
+            confidence: "中",
+          }],
+          corrections: [],
+          uncertain: [],
+        };
+        return JSON.stringify(targetedPlan);
+      },
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[1].request.sources.map((item) => item.id)).toEqual([textSource.id]);
+    expect(requests[1].request.protocolRepair?.errors[0]?.message).toContain(textSource.id);
+    expect(result.batch.notes.some((note) => note.sourceId === pdfSource.id)).toBe(true);
+    expect(result.batch.notes.some((note) => note.sourceId === textSource.id)).toBe(true);
+    expect(requests[1].request.vaultIndex?.some((node) => node.id === pdfPlan.sections[0].id && node.kind === "source-root")).toBe(true);
+    expect(result.batch.relations).toHaveLength(1);
+    expect(result.request.sources.map((item) => item.id)).toEqual([pdfSource.id, textSource.id]);
+    expect(result.request.pdfEvidenceImages?.some((image) => image.sourceId === pdfSource.id)).toBe(true);
+    expect(result.usedFallback).toBe(false);
+  });
+
+  it("rejects a review that silently omits sent embedded figures", () => {
+    const { pdfSource, plan, request } = illustratedPdfFixture();
+    const parsed = parseReviewAnalysisPlan(JSON.stringify(plan), [pdfSource], {
+      allowedPdfImageEvidence: [
+        ...request.pdfEvidenceImages ?? [],
+        ...pdfSource.pdfEvidence!.images!.map((image) => ({
+          sourceId: pdfSource.id, page: image.page, assetId: image.assetId!, kind: "embedded" as const,
+        })),
+      ],
+    });
+    expect(parsed.ok).toBe(false);
+    expect(parsed.errors.some((error) => error.message.includes("pdf-image-figure-27") && error.message.includes("图片"))).toBe(true);
+  });
+
+  it("repairs missing image placements before compiling a PDF review", async () => {
+    const { pdfSource, plan } = illustratedPdfFixture();
+    const requests: OpenAICompatibleModelRequest[] = [];
+    const result = await runReviewSkill([pdfSource], {
+      provider: "deepseek", apiKey: "test-key", fallbackToLocal: false,
+      modelInvoker: async (payload) => {
+        requests.push(payload);
+        return JSON.stringify(requests.length === 1 ? plan : {
+          ...plan,
+          sections: plan.sections.map((section, index) => ({
+            ...section,
+            imagePlacements: index === 0 ? pdfSource.pdfEvidence!.images!.slice(0, 26).map((image) => ({
+              assetId: image.assetId, sourcePage: image.page, placement: "after-section",
+              anchor: null, caption: "原文插图", alt: "原文插图", confidence: "高",
+            })) : [],
+          })),
+          imageExclusions: [{ sourceId: pdfSource.id, assetId: "pdf-image-figure-27", reason: "与 pdf-image-figure-26 是同一图的重复展示，无新增信息。" }],
+        });
+      },
+    });
+    expect(requests).toHaveLength(2);
+    expect(requests[1].request.protocolRepair).toBeDefined();
+    const files = buildVaultWriteFiles(result.batch);
+    expect(files.filter((file) => file.path.startsWith("附件/PDF图片/"))).toHaveLength(26);
+    expect(result.batch.notes.flatMap((note) => [...note.markdown.matchAll(/!\[\[附件\/PDF图片\/([^\]]+)\]\]/gu)])).toHaveLength(26);
+    expect(files.some((file) => file.path.includes("pdf-image-figure-27"))).toBe(false);
+    expect(result.usedFallback).toBe(false);
+    expect(result.batch.uncertain.some((message) => message.includes("pdf-image-figure-27") && message.includes("重复展示"))).toBe(true);
+  });
+
   it("sends all 13 scanned pages instead of omitting pages 9 through 13", () => {
     const { pdfSource } = scannedPdfFixture();
     const request = createReviewAnalysisRequest([pdfSource]);

@@ -23,7 +23,7 @@ import {
   type VaultKnowledgeRoot,
 } from "./lifemind-review-skill";
 import { formatKnowledgeMarkdown, normalizeFormulaExpression } from "./lifemind-presentation";
-import { effectiveSourceCharacterCount } from "./lifemind-source-structure";
+import { analyzeSourceStructures, effectiveSourceCharacterCount } from "./lifemind-source-structure";
 import { orderAnalysisSections } from "./lifemind-section-order";
 import { normalizeReviewSettings, type ReviewSettings } from "./lifemind-review-settings";
 
@@ -76,6 +76,7 @@ export type IntakeSource = {
   type: IntakeSourceType;
   content: string;
   stackHint?: string;
+  targetFolderHint?: string;
   pdfQuality?: PdfQualityAssessment;
   pdfEvidence?: PdfEvidence;
 };
@@ -657,9 +658,12 @@ export function createReviewBatchFromAnalysisPlan(
   const numberedNotes = applyNumberedTopicFolders(
     promotionPlan.notes,
     numberedSections,
+    normalizedSources,
     options.vaultContext,
+    compactedPlan.folderAnchors,
   );
-  const uniquePlan = ensureUniqueGeneratedNoteTargets(preserveKnownVaultDirectories(numberedNotes, vaultIndex));
+  const targetedNotes = applyTargetFolderHints(numberedNotes, normalizedSources);
+  const uniquePlan = ensureUniqueGeneratedNoteTargets(preserveKnownVaultDirectories(targetedNotes, vaultIndex));
   const uniqueNotes = uniquePlan.notes;
   const movePlan = alignMovesWithOrganizedNotes(
     dedupeVaultMoveFiles([...topicFolderPlan.moves, ...promotionPlan.moves]),
@@ -700,13 +704,18 @@ export function createReviewBatchFromAnalysisPlan(
     notes,
     relations,
     moves: movePlan.moves,
-    uncertain: [...validation.output.uncertain, ...unresolvedRelations, ...topicFolderPlan.uncertain, ...movePlan.uncertain],
+    uncertain: [
+      ...validation.output.uncertain,
+      ...(validation.output.imageExclusions ?? []).map((image) => `图片未插入（${normalizedSources.find((source) => source.id === image.sourceId)?.title ?? image.sourceId}，${image.assetId}）：${image.reason}`),
+      ...unresolvedRelations, ...topicFolderPlan.uncertain, ...movePlan.uncertain,
+    ],
   };
 }
 
 type CompactedAnalysisPlan = {
   sections: ReviewAnalysisSection[];
   relations: ReviewAnalysisRelation[];
+  folderAnchors: Map<string, string>;
 };
 
 /**
@@ -742,15 +751,20 @@ function pruneRedundantOverviewSections(
       .map((section) => section.id),
   );
 
-  if (removableIds.size === 0) return { sections, relations };
+  const folderAnchors = new Map<string, string>();
+  if (removableIds.size === 0) return { sections, relations, folderAnchors };
 
+  const sectionById = new Map(sections.map((section) => [section.id, section]));
   const retainedSections = sections
     .filter((section) => !removableIds.has(section.id))
     .map((section) => {
       if (!section.parentId || !removableIds.has(section.parentId)) return section;
 
       const retainedParentId = findRetainedParentId(section.parentId, sections, removableIds);
-      return retainedParentId ? { ...section, parentId: retainedParentId } : omitParentId(section);
+      if (retainedParentId) return { ...section, parentId: retainedParentId };
+      const anchor = stripSectionNumber(sectionById.get(section.parentId)?.title ?? "");
+      if (anchor) folderAnchors.set(section.id, anchor);
+      return omitParentId(section);
     });
   const removedTitles = new Set(
     sections
@@ -768,7 +782,7 @@ function pruneRedundantOverviewSections(
     !referencesRemovedSection(relation.target),
   );
 
-  return { sections: retainedSections, relations: retainedRelations };
+  return { sections: retainedSections, relations: retainedRelations, folderAnchors };
 }
 
 function findRetainedParentId(
@@ -1147,29 +1161,60 @@ function renderAnalysisImagePlacement(placement: ReviewAnalysisImagePlacement, s
 function applyNumberedTopicFolders(
   notes: GeneratedNote[],
   sections: ReviewAnalysisSection[],
+  sources: IntakeSource[],
   vaultContext?: VaultKnowledgeContext | null,
+  folderAnchors: Map<string, string> = new Map(),
 ) {
   const sectionById = new Map(sections.map((section) => [section.id, section]));
+  const anchorsBySectionId = new Map(folderAnchors);
+  const siblingGroups = new Map<string, ReviewAnalysisSection[]>();
+  for (const section of sections) {
+    if (section.status === "合并到旧笔记") continue;
+    if (section.parentId && sectionById.has(section.parentId)) continue;
+    if (section.placement && section.placement.mode !== "new-root") continue;
+    if (anchorsBySectionId.has(section.id)) continue;
+    siblingGroups.set(section.sourceId, [...(siblingGroups.get(section.sourceId) ?? []), section]);
+  }
+  for (const group of siblingGroups.values()) {
+    if (group.length < 2) continue;
+    const labels = group.map((section) => sharedColonTopicLabel(stripSectionNumber(section.title)));
+    const label = labels[0];
+    if (!label || labels.some((value) => normalizeComparableText(value) !== normalizeComparableText(label))) continue;
+    for (const section of group) anchorsBySectionId.set(section.id, label);
+  }
+  const sourceDirectoryNamesById = new Map(
+    analyzeSourceStructures(sources.map((source) => ({
+      id: source.id,
+      content: source.type === "pdf" ? source.title : `${source.title}\n${source.content}`,
+    }))).map((structure) => [
+      structure.sourceId,
+      new Set(structure.markers.map((marker) => normalizeComparableText(marker.label))),
+    ] as const),
+  );
   const foldersByRoot = new Map<string, Map<string, string>>();
   const maxByRoot = new Map<string, number>();
   const existingPaths = [
     ...(vaultContext?.roots.flatMap((root) => root.paths) ?? []),
     ...(vaultContext?.notes.map((note) => note.path.split("/").slice(0, -1).join("/")) ?? []),
   ];
+  const existingDirectoryPaths = existingPaths
+    .filter((path) => splitLogicalNotePath(path).length > 1)
+    .map(normalizeLogicalNotePath);
   for (const path of existingPaths) {
     const [rootName, folder] = splitLogicalNotePath(path);
     const match = folder?.match(/^(\d+)-(.+)$/u);
     if (!match) continue;
     const root = normalizeComparableText(rootName);
     const folders = foldersByRoot.get(root) ?? new Map<string, string>();
-    folders.set(normalizeComparableText(match[2]), folder);
+    folders.set(normalizeTopicKey(match[2]), folder);
     foldersByRoot.set(root, folders);
     maxByRoot.set(root, Math.max(maxByRoot.get(root) ?? 0, Number(match[1])));
   }
 
-  return notes.map((note) => {
+  const topicNumberedNotes = notes.map((note) => {
     if (note.status === "合并到旧笔记") return note;
-    let topic = sectionById.get(note.id);
+    const section = sectionById.get(note.id);
+    let topic = section;
     const visited = new Set<string>();
     while (topic?.parentId && !visited.has(topic.parentId)) {
       visited.add(topic.parentId);
@@ -1177,30 +1222,114 @@ function applyNumberedTopicFolders(
       if (!parent || extractChapterNumber(parent.title)) break;
       topic = parent;
     }
-    const topicTitle = stripSectionNumber(topic?.title ?? note.title) || "未分类主题";
     const [rootName = "未归类", ...relative] = splitLogicalNotePath(note.path);
     const root = normalizeComparableText(rootName);
+    const anchorTitle = anchorsBySectionId.get(note.id);
+    const walkedTitle = stripSectionNumber(topic?.title ?? note.title) || "未分类主题";
+    const colonLabel = sharedColonTopicLabel(walkedTitle);
+    const topicTitle = anchorTitle && normalizeComparableText(anchorTitle) !== root &&
+      (!section?.placement || section.placement.mode === "new-root")
+      ? anchorTitle
+      : colonLabel && normalizeComparableText(colonLabel) !== root ? colonLabel : walkedTitle;
     const folders = foldersByRoot.get(root) ?? new Map<string, string>();
-    // A selected numbered directory is already an organized destination.
-    if (/^\d+-/u.test(relative[0] ?? "")) {
+    const normalizedNotePath = normalizeLogicalNotePath(note.path);
+    const sourceDirectoryNames = sourceDirectoryNamesById.get(note.sourceId);
+    const hasSelectedExistingDirectory = section?.placement?.mode === "new-child" &&
+      existingDirectoryPaths.some((path) =>
+        (normalizedNotePath === path || normalizedNotePath.startsWith(`${path}/`)) &&
+        path.split("/").slice(1).some((segment) => sourceDirectoryNames?.has(segment)));
+    if (/^\d+-/u.test(relative[0] ?? "") || hasSelectedExistingDirectory) {
       return note;
     }
-    let folder = folders.get(normalizeComparableText(topicTitle));
+    let folder = folders.get(normalizeTopicKey(topicTitle));
     if (!folder) {
       const next = (maxByRoot.get(root) ?? 0) + 1;
       folder = `${String(next).padStart(2, "0")}-${topicTitle}`;
       maxByRoot.set(root, next);
-      folders.set(normalizeComparableText(topicTitle), folder);
+      folders.set(normalizeTopicKey(topicTitle), folder);
       foldersByRoot.set(root, folders);
     }
-    const remaining = relative.filter((segment) =>
-      normalizeComparableText(stripSectionNumber(segment)) !== normalizeComparableText(topicTitle));
+    const remaining = relative.filter((segment) => {
+      const label = stripSectionNumber(segment);
+      const normalized = normalizeTopicKey(label);
+      const topic = normalizeTopicKey(topicTitle);
+      return normalized !== topic && normalizeTopicKey(sharedColonTopicLabel(label)) !== topic;
+    });
     return { ...note, path: [rootName, folder, ...remaining].join(" / ") };
+  });
+
+  return applyNestedFolderNumbers(topicNumberedNotes, existingPaths);
+}
+
+function applyNestedFolderNumbers(notes: GeneratedNote[], existingPaths: string[]) {
+  const existingDirectoryNames = new Set(
+    existingPaths.flatMap((path) => splitLogicalNotePath(path).slice(1).map(normalizeComparableText)),
+  );
+  const maxByParent = new Map<string, number>();
+  const numberedNamesByParent = new Map<string, Map<string, string>>();
+  const parentKey = (segments: string[]) => normalizeComparableText(segments.join("/"));
+
+  for (const path of existingPaths) {
+    const segments = splitLogicalNotePath(path);
+    for (let index = 1; index < segments.length; index += 1) {
+      const match = segments[index].match(/^(\d+)-/u);
+      if (!match) continue;
+      const key = parentKey(segments.slice(0, index));
+      maxByParent.set(key, Math.max(maxByParent.get(key) ?? 0, Number(match[1])));
+    }
+  }
+
+  return notes.map((note) => {
+    if (note.status === "合并到旧笔记") return note;
+    const segments = splitLogicalNotePath(note.path);
+    if (segments.length <= 2) return note;
+
+    const organized = [segments[0]];
+    for (let index = 1; index < segments.length; index += 1) {
+      const segment = segments[index];
+      const key = parentKey(organized);
+      const existingNumber = segment.match(/^(\d+)-/u);
+      if (existingNumber) {
+        maxByParent.set(key, Math.max(maxByParent.get(key) ?? 0, Number(existingNumber[1])));
+        organized.push(segment);
+        continue;
+      }
+
+      const isTopLevelTopic = index === 1;
+      if (isTopLevelTopic || existingDirectoryNames.has(normalizeComparableText(segment))) {
+        organized.push(segment);
+        continue;
+      }
+
+      const names = numberedNamesByParent.get(key) ?? new Map<string, string>();
+      const nameKey = normalizeComparableText(segment);
+      let numberedName = names.get(nameKey);
+      if (!numberedName) {
+        const next = (maxByParent.get(key) ?? 0) + 1;
+        numberedName = `${String(next).padStart(2, "0")}-${segment}`;
+        maxByParent.set(key, next);
+        names.set(nameKey, numberedName);
+        numberedNamesByParent.set(key, names);
+      }
+      organized.push(numberedName);
+    }
+
+    return { ...note, path: organized.join(" / ") };
   });
 }
 
 function stripSectionNumber(title: string) {
   return title.replace(/^\d+(?:\.\d+)*\s+/u, "").trim();
+}
+
+function sharedColonTopicLabel(title: string) {
+  const match = /^([^：:]{2,80})[：:]/u.exec(title);
+  const label = match?.[1].trim() ?? "";
+  return normalizeComparableText(label).length >= 4 ? label : "";
+}
+
+function normalizeTopicKey(value: string) {
+  return normalizeComparableText(value).replace(/[^\p{L}\p{N}]/gu, "");
 }
 
 function preserveKnownVaultDirectories(notes: GeneratedNote[], vaultIndex: VaultKnowledgeNode[]) {
@@ -1600,7 +1729,20 @@ function normalizeSource(source: IntakeSource): IntakeSource {
     title: source.title.trim() || "未命名上传",
     content: source.content.trim(),
     stackHint: source.stackHint?.trim(),
+    targetFolderHint: source.targetFolderHint?.trim(),
   };
+}
+
+function applyTargetFolderHints(notes: GeneratedNote[], sources: IntakeSource[]) {
+  const targetFolderBySourceId = new Map(
+    sources.filter((source) => source.targetFolderHint?.trim()).map((source) => [source.id, source.targetFolderHint!.trim()]),
+  );
+
+  return notes.map((note) => {
+    const targetFolder = targetFolderBySourceId.get(note.sourceId);
+    if (!targetFolder || note.status === "合并到旧笔记") return note;
+    return { ...note, path: targetFolder.split(/[\\/]/u).filter(Boolean).join(" / ") };
+  });
 }
 
 const topicFolderGroupingMinimumEffectiveCharacters = 5000;

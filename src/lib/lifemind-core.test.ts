@@ -88,6 +88,43 @@ function deepSeekToolResponse(argumentsValue: unknown, toolName = "submit_review
 }
 
 describe("lifemind review core", () => {
+  it("places new notes in the nullable target folder selected by the model", () => {
+    const fileSource: IntakeSource = {
+      id: "java-pdf",
+      title: "Java 课件",
+      type: "pdf",
+      stackHint: "Java",
+      content: "课程内容",
+      targetFolderHint: "Java/Java基础",
+    };
+
+    const batch = createReviewBatchFromAnalysisPlan([fileSource], {
+      protocolVersion: REVIEW_ANALYSIS_PROTOCOL_VERSION,
+      stackDecisions: [{ sourceId: fileSource.id, name: "Java", confidence: "高", evidence: ["用户技术栈提示"] }],
+      sections: [{
+        id: "java-basic",
+        sourceId: fileSource.id,
+        title: "Java 构造方法",
+        role: "基本概念",
+        grain: "中颗粒度",
+        placement: { mode: "new-root", parentNodeId: null, branchName: null, targetNodeId: null },
+        parentId: null,
+        status: "新建笔记",
+        existingNoteTitle: null,
+        body: "构造方法用于初始化对象。",
+        formulas: [],
+        imagePlacements: [],
+        evidence: ["课程内容"],
+      }],
+      relations: [],
+      corrections: [],
+      uncertain: [],
+    });
+
+    expect(batch.notes[0]?.path).toBe("Java / Java基础");
+    expect(buildVaultWriteFiles(batch)[0]?.path).toBe("Java/Java基础/1.1 Java 构造方法.md");
+  });
+
   it("creates a review batch with corrections, classified notes, and relations", () => {
     const batch = createReviewBatch(sampleSources, {
       now: new Date(2026, 6, 10, 9, 30, 0),
@@ -103,9 +140,9 @@ describe("lifemind review core", () => {
       "where count(*) > 3",
     ]);
     expect(batch.notes.map((note) => [note.title, note.grain, note.path])).toEqual([
-      ["1.1 Java 控制台输出", "中颗粒度", "Java / 01-Java 控制台输出 / Java 基础语法 / 输入与输出"],
-      ["1.1 Python 列表 append", "小颗粒度", "Python / 01-Python 列表 append / Python 基础语法 / 列表"],
-      ["1.1 SQL WHERE 与 HAVING", "小颗粒度", "数据库 / 01-SQL WHERE 与 HAVING / SQL 查询 / 聚合查询"],
+      ["1.1 Java 控制台输出", "中颗粒度", "Java / 01-Java 控制台输出 / 01-Java 基础语法 / 01-输入与输出"],
+      ["1.1 Python 列表 append", "小颗粒度", "Python / 01-Python 列表 append / 01-Python 基础语法 / 01-列表"],
+      ["1.1 SQL WHERE 与 HAVING", "小颗粒度", "数据库 / 01-SQL WHERE 与 HAVING / 01-SQL 查询 / 01-聚合查询"],
     ]);
     expect(batch.relations).toContainEqual({
       type: "前置知识",
@@ -124,9 +161,9 @@ describe("lifemind review core", () => {
     expect(files.map((file) => file.path)).toContain("00-原始上传/src-java-Java 控制台输出原文.md");
     expect(files.map((file) => file.path)).toContain("10-审理结果/1.1 Java 控制台输出.md");
     expect(files.map((file) => file.path)).toContain("20-生成预览/Java/00-导览/00-Java 导览.md");
-    expect(files.map((file) => file.path)).toContain("20-生成预览/Java/01-Java控制台输出/Java基础语法/输入与输出/1.1 Java 控制台输出.md");
+    expect(files.map((file) => file.path)).toContain("20-生成预览/Java/01-Java控制台输出/01-Java基础语法/01-输入与输出/1.1 Java 控制台输出.md");
     expect(files.find((file) => file.path === "00-审理确认总览.md")?.content).toContain(
-      "[[20-生成预览/Java/01-Java控制台输出/Java基础语法/输入与输出/1.1 Java 控制台输出|1.1 Java 控制台输出]]",
+      "[[20-生成预览/Java/01-Java控制台输出/01-Java基础语法/01-输入与输出/1.1 Java 控制台输出|1.1 Java 控制台输出]]",
     );
   });
 
@@ -137,9 +174,9 @@ describe("lifemind review core", () => {
     const files = buildVaultWriteFiles(batch);
 
     expect(files.map((file) => file.path)).toEqual([
-      "Java/01-Java控制台输出/Java基础语法/输入与输出/1.1 Java 控制台输出.md",
-      "Python/01-Python列表append/Python基础语法/列表/1.1 Python 列表 append.md",
-      "数据库/01-SQLWHERE与HAVING/SQL查询/聚合查询/1.1 SQL WHERE 与 HAVING.md",
+      "Java/01-Java控制台输出/01-Java基础语法/01-输入与输出/1.1 Java 控制台输出.md",
+      "Python/01-Python列表append/01-Python基础语法/01-列表/1.1 Python 列表 append.md",
+      "数据库/01-SQLWHERE与HAVING/01-SQL查询/01-聚合查询/1.1 SQL WHERE 与 HAVING.md",
     ]);
     expect(files.some((file) => /\/00-.*导览\.md$/.test(file.path))).toBe(false);
     expect(files[0].content).not.toContain("# Java 控制台输出");
@@ -174,10 +211,10 @@ describe("lifemind review core", () => {
     expect(batch.notes[0]).toMatchObject({
       title: "1.1 C++ vector 记录",
       grain: "中颗粒度",
-      path: "C++ / 01-C++ vector 记录 / 待细分",
+      path: "C++ / 01-C++ vector 记录 / 01-待细分",
       status: "新建笔记",
     });
-    expect(noteVaultPath(batch.notes[0])).toBe("C++/01-C++vector记录/待细分/1.1 C++ vector 记录.md");
+    expect(noteVaultPath(batch.notes[0])).toBe("C++/01-C++vector记录/01-待细分/1.1 C++ vector 记录.md");
     expect(batch.notes[0].markdown).toContain("vector 可以动态存储同类型元素");
   });
 
@@ -589,7 +626,7 @@ describe("lifemind review core", () => {
           path: ["z 变换"],
           status: "新建笔记",
           existingNoteTitle: null,
-          body: "- 双边变换：X(z) = Σ x(n)z^{−n}。",
+          body: "- 双边变换：X(z) = Σ x(n)z^{−n}。\n- 卷积定理：若 y(n)=x(n)*h(n)，那么 Y(z)=X(z)H(z)。",
           formulas: [],
           imagePlacements: [],
           evidence: ["第 1 页"],
@@ -607,6 +644,9 @@ describe("lifemind review core", () => {
     const batch = createReviewBatchFromAnalysisPlan([source], parsed.output);
     expect(batch.notes[0]?.title).toBe("1.1 z 变换");
     expect(batch.notes[0]?.markdown).toContain("$X(z) = \\sum x(n)z^{-n}$");
+    expect(batch.notes[0]?.markdown).toContain("$y(n)=x(n) \\ast h(n)$");
+    expect(buildVaultWriteFiles(batch).find((file) => file.path.endsWith("1.1 z 变换.md"))?.content)
+      .toContain("$y(n)=x(n) \\ast h(n)$");
     expect(batch.notes[0]?.markdown).not.toContain("附件/PDF页面");
     expect(buildVaultWriteFiles(batch).some((file) => file.path.startsWith("附件/PDF页面/"))).toBe(false);
   });
@@ -661,28 +701,19 @@ describe("lifemind review core", () => {
       corrections: [],
       uncertain: [],
     }), [source], {
-      allowedPdfImageEvidence: [{
-        sourceId: source.id,
-        page: 1,
-        assetId: "pdf-image-src-embedded-image-page-1-1",
-        kind: "embedded",
-      }],
+      allowedPdfImageEvidence: [],
     });
 
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) throw new Error("expected PDF analysis plan to pass");
 
     const batch = createReviewBatchFromAnalysisPlan([source], parsed.output, {
-      allowedPdfImageEvidence: [{
-        sourceId: source.id,
-        page: 1,
-        assetId: "pdf-image-src-embedded-image-page-1-1",
-        kind: "embedded",
-      }],
+      allowedPdfImageEvidence: [],
     });
     const files = buildVaultWriteFiles(batch);
 
     expect(batch.notes[0]?.markdown).not.toContain("附件/PDF页面");
+    expect(batch.uncertain).toEqual([]);
     expect(files.some((file) => file.path.startsWith("附件/PDF页面/"))).toBe(false);
     expect(files.some((file) => file.binary)).toBe(false);
   });
@@ -1338,7 +1369,7 @@ describe("lifemind review core", () => {
 
     expect(requests).toHaveLength(2);
     expect(result.usedFallback).toBe(false);
-    expect(result.batch.notes[0].path).toBe("操作系统 / 01-操作系统总览 / 总览");
+    expect(result.batch.notes[0].path).toBe("操作系统 / 01-操作系统总览 / 01-总览");
     expect(result.message).toContain("自动重试");
   });
 
@@ -1385,8 +1416,8 @@ describe("lifemind review core", () => {
       now: new Date(2026, 6, 10, 9, 30, 0),
     });
 
-    expect(batch.notes[0].path).toBe("TI嵌入式 / 01-Port Segment / 术语");
-    expect(noteVaultPath(batch.notes[0])).toBe("TI嵌入式/01-PortSegment/术语/1.1 Port Segment.md");
+    expect(batch.notes[0].path).toBe("TI嵌入式 / 01-Port Segment / 01-术语");
+    expect(noteVaultPath(batch.notes[0])).toBe("TI嵌入式/01-PortSegment/01-术语/1.1 Port Segment.md");
     expect(batch.notes[0].path).not.toContain("GPIO");
     expect(batch.notes[0].markdown).toContain("归类：[[TI嵌入式]]");
   });
@@ -1460,8 +1491,8 @@ describe("lifemind review core", () => {
 
     const batch = createReviewBatchFromAnalysisPlan([source], parsed.output, { vaultContext });
 
-    expect(batch.notes[0].path).toBe("TI嵌入式 / 01-Port Segment / 术语");
-    expect(noteVaultPath(batch.notes[0])).toBe("TI嵌入式/01-PortSegment/术语/1.1 Port Segment.md");
+    expect(batch.notes[0].path).toBe("TI嵌入式 / 01-Port Segment / 01-术语");
+    expect(noteVaultPath(batch.notes[0])).toBe("TI嵌入式/01-PortSegment/01-术语/1.1 Port Segment.md");
     expect(batch.notes[0].path).not.toContain("MSPM0G3507");
     expect(batch.notes[0].path).not.toContain("GPIO");
   });
@@ -1536,8 +1567,8 @@ describe("lifemind review core", () => {
     const batch = createReviewBatchFromAnalysisPlan([source], parsed.output);
 
     expect(batch.notes.map((note) => note.path)).toEqual([
-      "操作系统 / 01-操作系统总览 / 操作系统基础",
-      "操作系统 / 01-操作系统总览 / 进程管理",
+      "操作系统 / 01-操作系统总览 / 01-操作系统基础",
+      "操作系统 / 01-操作系统总览 / 02-进程管理",
     ]);
     expect(batch.relations).toContainEqual({
       type: "包含",
@@ -2171,7 +2202,7 @@ describe("lifemind review core", () => {
     });
 
     expect(result.usedFallback).toBe(false);
-    expect(result.batch.notes[0].path).toBe("操作系统 / 01-操作系统进程 / 进程与线程");
+    expect(result.batch.notes[0].path).toBe("操作系统 / 01-操作系统进程 / 01-进程与线程");
     expect(result.batch.notes[0].markdown).toContain("进程是操作系统进行资源分配的基本单位");
   });
 
@@ -2621,10 +2652,10 @@ git checkout -b feature/login`,
     );
 
     expect(batch.notes.map((note) => [note.title, note.grain, note.path])).toEqual([
-      ["1.1 Git 工具总览", "大颗粒度", "Git / 01-Git 工具总览 / Git 工具"],
-      ["1.2 Git 工具基本概念", "中颗粒度", "Git / 01-Git 工具总览 / Git 工具 / 基本概念"],
-      ["1.3 Git 工具应用步骤", "中颗粒度", "Git / 01-Git 工具总览 / Git 工具 / 应用步骤"],
-      ["1.4 Git 常用命令与代码", "小颗粒度", "Git / 01-Git 工具总览 / Git 工具 / 命令与代码"],
+      ["1.1 Git 工具总览", "大颗粒度", "Git / 01-Git 工具总览 / 01-Git 工具"],
+      ["1.2 Git 工具基本概念", "中颗粒度", "Git / 01-Git 工具总览 / 01-Git 工具 / 01-基本概念"],
+      ["1.3 Git 工具应用步骤", "中颗粒度", "Git / 01-Git 工具总览 / 01-Git 工具 / 02-应用步骤"],
+      ["1.4 Git 常用命令与代码", "小颗粒度", "Git / 01-Git 工具总览 / 01-Git 工具 / 03-命令与代码"],
     ]);
     expect(batch.notes[1].markdown).toContain("Pull Request");
     expect(batch.notes[2].markdown).toContain("创建团队仓库");
@@ -3328,7 +3359,7 @@ git checkout -b feature/login`,
     };
     const batch = createReviewBatchFromAnalysisPlan([source], plan);
 
-    expect(batch.notes[0].path).toMatch(/^操作系统 \/ 01-.+ \/ 总览$/u);
+    expect(batch.notes[0].path).toMatch(/^操作系统 \/ 01-.+ \/ 01-总览$/u);
     expect(batch.notes[0].path).not.toContain("就绪队列指针");
     expect(batch.notes[0].path).not.toContain("FCB");
   });
@@ -3714,12 +3745,12 @@ git checkout -b feature/login`,
       },
     });
 
-    expect(batch.notes[0].path).toBe("TI嵌入式 / 01-PWM 计数模式 / MSPM0G3507 / PWM");
+    expect(batch.notes[0].path).toBe("TI嵌入式 / 01-PWM 计数模式 / MSPM0G3507 / 01-PWM");
     expect(batch.relations).toContainEqual({ type: "包含", source: "PWM", target: "1.1 PWM 计数模式" });
     expect(batch.moves).toEqual([
       {
         fromPath: "TI嵌入式/MSPM0G3507/PWM.md",
-        toPath: "TI嵌入式/01-PWM计数模式/MSPM0G3507/PWM/PWM.md",
+        toPath: "TI嵌入式/01-PWM计数模式/MSPM0G3507/01-PWM/PWM.md",
         noteId: "promote-existing-topic-pwm",
         title: "PWM",
         reason: "新笔记“1.1 PWM 计数模式”是既有主题“PWM”的下级分支，需把单篇旧笔记升级为主题文件夹。",
@@ -3813,7 +3844,7 @@ git checkout -b feature/login`,
     );
 
     expect(buildVaultMoveFiles(result.batch)[0]?.fromPath).toBe("TI嵌入式/MSPM0G3507/PWM.md");
-    expect(buildVaultMoveFiles(result.batch)[0]?.toPath).toBe("TI嵌入式/01-PWM模式/MSPM0G3507/PWM/PWM.md");
+    expect(buildVaultMoveFiles(result.batch)[0]?.toPath).toBe("TI嵌入式/01-PWM模式/MSPM0G3507/01-PWM/PWM.md");
   });
 
   it("uses the second quality review pass as the final external model result", async () => {
@@ -3984,7 +4015,7 @@ git checkout -b feature/login`,
       },
     );
 
-    expect(result.batch.notes[0].path).toBe("嵌入式 / 01-系统延时 / 系统时序 / 延时");
+    expect(result.batch.notes[0].path).toBe("嵌入式 / 01-系统延时 / 01-系统时序 / 01-延时");
     expect(result.batch.notes[0].markdown).toContain("前置知识：[[GPIO 接口]]");
   });
 

@@ -41,7 +41,8 @@ export function formatKnowledgeMarkdown(markdown: string): string {
 }
 
 function formatKnowledgeLine(line: string) {
-  if (!line.trim() || line.includes("`")) return line;
+  if (!line.trim()) return line;
+  if (line.includes("`")) return formatFormulaLine(line);
 
   const diagram = parseStepDiagram(line);
   if (diagram) return renderStepDiagram(diagram);
@@ -52,14 +53,16 @@ function formatKnowledgeLine(line: string) {
 function formatFormulaLine(line: string) {
   if (line.includes("$$") || /(?:^|\s)where\s/iu.test(line)) return line;
 
-  const tokens = line.split(/(\$\$[\s\S]*?\$\$|\$[^$\n]*\$|<[^>]*>)/gu);
-
-  return tokens
-    .map((token, index) => {
-      const isProtected = index % 2 === 1;
-      return isProtected ? token : wrapBareFormulaSegments(token);
-    })
-    .join("");
+  // Protect only the code span, so formulas elsewhere on the line still get math delimiters.
+  const protectedSegments = /(`+).*?\1(?!`)|\$[^$\n]*\$|<[^>]*>/gu;
+  let cursor = 0;
+  let formatted = "";
+  for (const match of line.matchAll(protectedSegments)) {
+    formatted += wrapBareFormulaSegments(line.slice(cursor, match.index));
+    formatted += match[0].startsWith("$") ? normalizeConvolutionOperators(match[0]) : match[0];
+    cursor = match.index + match[0].length;
+  }
+  return formatted + wrapBareFormulaSegments(line.slice(cursor));
 }
 
 const BARE_FORMULA_PATTERN = /(?<![\w$])([A-Za-zα-ωΑ-Ω](?:[A-Za-z0-9_α-ωΑ-Ω]*)(?:(?:\([^()\n]*\)|\[[^\[\]\n]*\]))*\s*=\s*[^$，。；;：:\n!?！？?]+?)(?=\s*(?:[，。；;：:\n!?！？?]|$))/gu;
@@ -89,7 +92,7 @@ function isBareFormulaCandidate(formula: string) {
 }
 
 export function normalizeFormulaExpression(value: string) {
-  return value
+  return normalizeConvolutionOperators(value)
     .replace(/[−–—]/gu, "-")
     .replace(/[Σ∑]/gu, "\\sum")
     .replace(/[∫]/gu, "\\int")
@@ -111,6 +114,11 @@ export function normalizeFormulaExpression(value: string) {
     .replace(/²/gu, "^2")
     .replace(/³/gu, "^3")
     .trim();
+}
+
+function normalizeConvolutionOperators(value: string) {
+  // Keep conjugates (x^*) and starred LaTeX commands intact; only normalize signal-to-signal operators.
+  return value.replace(/([)\]])\s*(?:\\?\*|∗)\s*(?=[A-Za-z][A-Za-z0-9_]*\s*[([])/gu, "$1 \\ast ");
 }
 
 function parseStepDiagram(line: string) {

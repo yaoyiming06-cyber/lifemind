@@ -806,6 +806,7 @@ export default function Home() {
         settings: settingsSnapshot,
         vaultContext: vaultKnowledge.context,
         modelInvoker: isDesktopApp() ? invokeReviewSkillModel : undefined,
+        targetFolderInvoker: isDesktopApp() ? invokeReviewSkillModel : undefined,
         diagnosticLogger: isDesktopApp()
           ? async (event) => {
               try {
@@ -819,7 +820,7 @@ export default function Home() {
       const nextBatch = result.batch;
 
       setReviewBatch(nextBatch);
-      setReviewInputSources(readableSources);
+      setReviewInputSources(nextBatch.sources);
       setReviewUsage(result.usage);
       setPreviewFiles(buildPreviewFiles(nextBatch));
       setBatchStatus("draft");
@@ -840,7 +841,12 @@ export default function Home() {
         .join(" ");
       const pdfQualityReminder = recordPdfQualitySamples(readableSources);
       setReviewEngineMessage(
-        [result.message, vaultKnowledge.message, pdfQualityMessage, pdfQualityReminder].filter(Boolean).join(" "),
+        [
+          result.message,
+          vaultKnowledge.message,
+          pdfQualityMessage,
+          pdfQualityReminder,
+        ].filter(Boolean).join(" "),
       );
       setActiveNav("审理");
       setActiveTab("AI 结果");

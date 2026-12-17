@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatKnowledgeMarkdown } from "./lifemind-presentation";
+import { formatKnowledgeMarkdown, normalizeFormulaExpression } from "./lifemind-presentation";
 
 describe("formula presentation", () => {
   it("wraps clear algebraic equations in Obsidian MathJax delimiters", () => {
@@ -40,5 +40,34 @@ describe("formula presentation", () => {
     expect(formatted).toContain("$z = e^{sT}$");
     expect(formatted).toContain("$X(z) = \\sum x(n)z^{-n}$");
     expect(formatted).toContain("lifemind-label");
+  });
+
+  it("protects the convolution operator in the user's theorem sentence", () => {
+    const formatted = formatKnowledgeMarkdown(
+      "- 卷积定理：若 y(n)=x(n)*h(n)，那么 Y(z)=X(z)H(z)。",
+    );
+
+    expect(formatted).toContain("$y(n)=x(n) \\ast h(n)$");
+    expect(formatted).toContain("$Y(z)=X(z)H(z)$");
+    expect(formatted).not.toContain("x(n)*h(n)");
+    expect(formatKnowledgeMarkdown(formatted)).toBe(formatted);
+  });
+
+  it("normalizes convolution notation in model formula fields without changing other LaTeX stars", () => {
+    expect(normalizeFormulaExpression("y(n)=x(n)*h(n)")).toBe("y(n)=x(n) \\ast h(n)");
+    expect(normalizeFormulaExpression("y[n] = x[n] \\* h[n]")).toBe("y[n] = x[n] \\ast h[n]");
+    expect(normalizeFormulaExpression("y(t)=x(t)∗h(t)")).toBe("y(t)=x(t) \\ast h(t)");
+    expect(normalizeFormulaExpression("x^*(n) + \\operatorname*{argmax}_{x} f(x)")).toBe(
+      "x^*(n) + \\operatorname*{argmax}_{x} f(x)",
+    );
+  });
+
+  it("formats a convolution equation next to inline code while preserving the code", () => {
+    const formatted = formatKnowledgeMarkdown(
+      "- 卷积定理：`conv(x, h)` 对应 y(n)=x(n)*h(n)，那么可计算输出。",
+    );
+
+    expect(formatted).toContain("`conv(x, h)`");
+    expect(formatted).toContain("$y(n)=x(n) \\ast h(n)$");
   });
 });

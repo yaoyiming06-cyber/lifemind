@@ -17,6 +17,7 @@ import {
   type LogicLinkUpdateDraft,
   type LogicLinkUpdateRequest,
 } from "./lifemind-link-update";
+import type { VaultKnowledgeNode } from "./lifemind-review-skill";
 import { normalizeReviewSettings, type ReviewSettings } from "./lifemind-review-settings";
 
 export type ReviewSkillProvider =
@@ -58,7 +59,17 @@ export type ReviewSkillRunnerConfig = {
   modelInvoker?: (
     payload: OpenAICompatibleModelRequest<ReviewAnalysisRequest>,
   ) => Promise<string | ReviewModelInvocation>;
+  targetFolderInvoker?: (
+    payload: OpenAICompatibleModelRequest<TargetFolderRequest>,
+  ) => Promise<string | ReviewModelInvocation>;
   diagnosticLogger?: (event: ReviewDiagnosticEvent) => void | Promise<void>;
+};
+
+export type TargetFolderRequest = {
+  pastedText: string;
+  stackHint: string;
+  uploadedFiles: Array<{ title: string; type: IntakeSource["type"] }>;
+  candidateFolders: string[];
 };
 
 export type ReviewModelUsage = {
@@ -156,7 +167,7 @@ export type ReviewDiagnosticEvent = {
 export type DeepSeekToolDefinition = {
   type: "function";
   function: {
-    name: "submit_review_plan" | "submit_logic_link_update";
+    name: "submit_review_plan" | "submit_logic_link_update" | "extract_target_folder";
     description: string;
     strict: true;
     parameters: Record<string, unknown>;
@@ -194,6 +205,20 @@ export const deepSeekReviewTool: DeepSeekToolDefinition = {
               summary: { type: "string" },
             },
             required: ["sourceId", "page", "status", "sectionIds", "evidenceIds", "summary"],
+          },
+        },
+        imageExclusions: {
+          type: "array",
+          description: "仅列出本轮已发送但不插入的 PDF 内嵌图片；每张其余图片都必须出现在 sections[].imagePlacements 中。知识图表默认保留，装饰或重复图才可排除并给出具体原因。",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              sourceId: { type: "string" },
+              assetId: { type: "string" },
+              reason: { type: "string" },
+            },
+            required: ["sourceId", "assetId", "reason"],
           },
         },
         stackDecisions: {
@@ -343,7 +368,27 @@ export const deepSeekReviewTool: DeepSeekToolDefinition = {
         },
         uncertain: { type: "array", items: { type: "string" } },
       },
-      required: ["protocolVersion", "pageCoverage", "stackDecisions", "sections", "relations", "corrections", "uncertain"],
+      required: ["protocolVersion", "pageCoverage", "imageExclusions", "stackDecisions", "sections", "relations", "corrections", "uncertain"],
+    },
+  },
+};
+
+export const deepSeekTargetFolderTool: DeepSeekToolDefinition = {
+  type: "function",
+  function: {
+    name: "extract_target_folder",
+    description: "只提取用户明确指定的 Vault 目标目录；不判断知识分类，不返回其他审理字段。",
+    strict: true,
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        targetFolder: {
+          anyOf: [{ type: "string" }, { type: "null" }],
+          description: "用户明确要求放入的 Vault 目录，必须逐字选自 candidateFolders；无明确目录要求时为 null。",
+        },
+      },
+      required: ["targetFolder"],
     },
   },
 };
@@ -420,6 +465,106 @@ type OpenAICompatibleResponse = {
 const DEFAULT_DRAFT_MAX_OUTPUT_TOKENS = 10_000;
 const DEFAULT_FINAL_MAX_OUTPUT_TOKENS = 10_000;
 const DEFAULT_REPAIR_MAX_OUTPUT_TOKENS = 16_000;
+const MAX_TARGET_FOLDER_TEXT_CHARACTERS = 80;
+
+async function extractTargetFolderFromPastedText(
+  sources: IntakeSource[],
+  config: ReviewSkillRunnerConfig,
+): Promise<{ sources: IntakeSource[]; targetFolder: string | null; usage?: ReviewModelUsage } | null> {
+  const pastedText = sources.find((source) => source.id === "pasted-1" && source.type === "text");
+  const uploadedSources = sources.filter((source) => source !== pastedText);
+  if (!pastedText || uploadedSources.length === 0) return null;
+  const normalizedText = pastedText.content.trim();
+  if (!normalizedText || Array.from(normalizedText).length > MAX_TARGET_FOLDER_TEXT_CHARACTERS) return null;
+
+  const candidateFolders = [...new Set((config.vaultContext?.roots ?? []).flatMap((root) => root.paths))];
+  if (candidateFolders.length === 0) return null;
+
+  const request: TargetFolderRequest = {
+    pastedText: normalizedText,
+    stackHint: pastedText.stackHint?.trim() || uploadedSources.map((source) => source.stackHint?.trim()).filter(Boolean).join(" / "),
+    uploadedFiles: uploadedSources.map(({ title, type }) => ({ title, type })),
+    candidateFolders,
+  };
+  const modelRequest: OpenAICompatibleModelRequest<TargetFolderRequest> = {
+    baseUrl: config.baseUrl || getReviewModelProviderPreset(config.provider)?.baseUrl || "",
+    apiKey: config.apiKey ?? "",
+    model: config.model || getReviewModelProviderPreset(config.provider)?.model || "",
+    apiFormat: config.apiFormat || getReviewModelProviderPreset(config.provider)?.apiFormat || "deepseek-strict-tools",
+    systemPrompt: [
+      "你只负责识别用户是否在粘贴文本中指定了本批次上传文件的目标 Vault 目录。",
+      "只允许返回 extract_target_folder 工具调用；只返回 targetFolder 一个字段。",
+      "targetFolder 必须是 candidateFolders 中的完整路径；无法确认用户明确指定了哪一个候选目录时返回 null。",
+      "单行短文本以冒号结尾（例如“Java基础：”）通常是在指定目录；仅当它和候选目录确切匹配时才返回该目录。",
+      "上传文件名和技术栈仅用于消歧；不要用文件主题代替用户指定的目录。",
+      "不能根据文件名、主题相似度或常见组织习惯猜测目录。",
+    ].join("\n"),
+    request,
+    maxOutputTokens: 256,
+    tool: deepSeekTargetFolderTool,
+  };
+  const invocation = config.targetFolderInvoker
+    ? normalizeModelInvocation(await config.targetFolderInvoker(modelRequest))
+    : await callExternalTargetFolderModel(modelRequest, config);
+  const parsed = parseTargetFolder(invocation.output, candidateFolders);
+  if (!parsed) return { sources, targetFolder: null, usage: invocation.usage };
+
+  return {
+    sources: uploadedSources.map((source) => ({ ...source, targetFolderHint: parsed })),
+    targetFolder: parsed,
+    usage: invocation.usage,
+  };
+}
+
+function parseTargetFolder(raw: string, candidates: string[]) {
+  try {
+    const parsed = JSON.parse(raw) as { targetFolder?: unknown };
+    if (typeof parsed.targetFolder !== "string") return null;
+    const target = parsed.targetFolder.trim().replace(/\\/gu, "/").replace(/\/+$/u, "");
+    return candidates.some((candidate) => candidate.replace(/\\/gu, "/").replace(/\/+$/u, "") === target)
+      ? target
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function callExternalTargetFolderModel(
+  payload: OpenAICompatibleModelRequest<TargetFolderRequest>,
+  config: ReviewSkillRunnerConfig,
+): Promise<ReviewModelInvocation> {
+  if (payload.apiFormat !== "deepseek-strict-tools") {
+    throw new Error("当前仅支持 DeepSeek Strict Tool Call。");
+  }
+  const fetcher = config.fetcher ?? fetch;
+  const response = await fetcher(buildChatCompletionsUrl(payload.baseUrl), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + payload.apiKey,
+    },
+    body: JSON.stringify({
+      model: payload.model,
+      max_tokens: payload.maxOutputTokens ?? 256,
+      temperature: 0,
+      tools: [deepSeekTargetFolderTool],
+      thinking: { type: "disabled" },
+      tool_choice: { type: "function", function: { name: deepSeekTargetFolderTool.function.name } },
+      messages: [
+        { role: "system", content: payload.systemPrompt },
+        { role: "user", content: JSON.stringify(payload.request) },
+      ],
+    }),
+  });
+  const result = (await response.json().catch(() => null)) as OpenAICompatibleResponse | null;
+  if (!response.ok) throw new Error(result?.error?.message || "目录识别请求失败：HTTP " + response.status);
+  if (!result) throw new Error("目录识别响应不是合法 JSON。");
+  return {
+    output: extractDeepSeekToolArguments(result, deepSeekTargetFolderTool.function.name),
+    usage: normalizeOpenAICompatibleUsage(result.usage),
+    finishReason: result.choices?.[0]?.finish_reason,
+  };
+}
 
 export function estimateDeepSeekCost(
   model: string,
@@ -481,16 +626,25 @@ export async function runReviewSkill(
   // Copy before the first await so edits apply only to a subsequent batch.
   const settings = config.settings ? normalizeReviewSettings(config.settings) : undefined;
   config = { ...config, settings };
-  const selectedVaultContext = selectVaultContextForSources(config.vaultContext, sources);
+  let targetFolderSelection: Awaited<ReturnType<typeof extractTargetFolderFromPastedText>> = null;
+  if (config.provider !== "local") {
+    try {
+      targetFolderSelection = await extractTargetFolderFromPastedText(sources, config);
+    } catch {
+      targetFolderSelection = null;
+    }
+  }
+  const reviewSources = targetFolderSelection?.sources ?? sources;
+  const selectedVaultContext = selectVaultContextForSources(config.vaultContext, reviewSources);
   const qualityPasses = settings ? settings.qualityReviews + 1 : (config.qualityPasses ?? 1);
-  const request = createReviewAnalysisRequest(sources, selectedVaultContext, {
+  const request = createReviewAnalysisRequest(reviewSources, selectedVaultContext, {
     reviewMode: qualityPasses > 1 ? "draft-pass" : "single-pass",
     reviewSettings: settings ? { noteDivision: settings.noteDivision, findRelations: settings.findRelations } : undefined,
   });
 
   if (config.provider === "local") {
     return runLocalReviewSkill(
-      sources,
+      reviewSources,
       request,
       selectedVaultContext,
       "当前使用本地 fallback 审理，未调用外部模型。",
@@ -502,11 +656,11 @@ export async function runReviewSkill(
   try {
     const result =
       qualityPasses > 1
-        ? await callExternalReviewSkillWithQualityPass(request, sources, selectedVaultContext, config, qualityPasses - 1)
-        : await callExternalReviewSkillUntilValid(request, sources, config);
+        ? await callExternalReviewSkillWithQualityPass(request, reviewSources, selectedVaultContext, config, qualityPasses - 1)
+        : await callExternalReviewSkillUntilValid(request, reviewSources, config);
 
     return {
-      batch: createReviewBatchFromAnalysisPlan(sources, result.output, {
+      batch: createReviewBatchFromAnalysisPlan(reviewSources, result.output, {
         settings,
         vaultContext: selectedVaultContext,
         allowedPdfImageEvidence: result.request.pdfEvidenceImages?.map(({ sourceId, page, assetId, kind }) => ({
@@ -522,15 +676,18 @@ export async function runReviewSkill(
       rawOutput: result.rawOutput,
       usage: summarizeReviewUsage(
         (config.model || getReviewModelProviderPreset(config.provider)?.model || "").trim(),
-        result.usages,
+        targetFolderSelection ? [...result.usages, targetFolderSelection.usage] : result.usages,
       ),
-      message: buildExternalReviewMessage(result, qualityPasses),
+      message: [
+        buildExternalReviewMessage(result, qualityPasses),
+        targetFolderSelection?.targetFolder ? `已将粘贴文本识别为目标目录“${targetFolderSelection.targetFolder}”。` : "",
+      ].filter(Boolean).join(" "),
     };
   } catch (error) {
     if (config.fallbackToLocal ?? true) {
       const reason = error instanceof Error ? error.message : String(error);
       return runLocalReviewSkill(
-        sources,
+        reviewSources,
         request,
         selectedVaultContext,
         `外部模型审理失败，已使用本地 fallback：${reason}`,
@@ -580,24 +737,7 @@ async function callExternalReviewSkillUntilValid(
   qualityFallbackToDraft?: boolean;
   qualityFallbackReason?: string;
 }> {
-  const parseOptions = {
-    noteDivision: request.reviewSettings?.noteDivision,
-    enforceStackHints: true,
-    externalReferenceTitles: [
-      ...(request.vaultContext?.notes.map((note) => note.title) ?? []),
-      ...(request.vaultContext?.roots.map((root) => root.name) ?? []),
-    ],
-    knownRootNames: request.vaultContext?.roots.map((root) => root.name) ?? [],
-    taxonomyCandidates: request.taxonomyCandidates ?? [],
-    vaultIndex: request.vaultIndex ?? [],
-    allowLegacyPathCompatibility: true,
-    allowedPdfImageEvidence: request.pdfEvidenceImages?.map(({ sourceId, page, assetId, kind }) => ({
-      sourceId,
-      page,
-      assetId,
-      kind,
-    })) ?? [],
-  };
+  const parseOptions = getReviewAnalysisValidationOptions(request);
   const firstAttempt = usages.push(undefined) - 1;
   const firstResponse = await callExternalReviewSkill(request, config);
   usages[firstAttempt] = firstResponse.usage;
@@ -615,6 +755,67 @@ async function callExternalReviewSkillUntilValid(
   }
 
   await reportReviewValidationFailure(config, request, firstParsed.errors, firstResponse, 1);
+
+  const omittedSources = findSourcesWithoutSections(firstRawOutput, sources);
+  const coveredSources = sources.filter((source) => !omittedSources.some((omitted) => omitted.id === source.id));
+  if (omittedSources.length > 0 && coveredSources.length > 0) {
+    const partialOutput = parseReviewAnalysisPlan(
+      JSON.stringify(filterReviewPlanToSources(firstRawOutput, coveredSources, request.vaultIndex ?? [])),
+      coveredSources,
+      parseOptions,
+    );
+    if (partialOutput.ok) {
+      const targetedRequest = createReviewAnalysisRequest(omittedSources, request.vaultContext, {
+        reviewSettings: request.reviewSettings,
+        reviewMode: "repair-pass",
+        protocolRepair: {
+          errors: [{
+            path: "$.sections",
+            message: `上一轮遗漏了这些来源，必须只补充它们：${omittedSources.map((source) => `${source.title} (${source.id})`).join("、")}。`,
+          }],
+          previousOutput: "首轮计划保留给系统合并。请只审理本次请求中的缺失来源，完整返回它们的技术栈判断、知识分段、页面覆盖、关系和更正。",
+        },
+      });
+      const earlierSectionNodes: VaultKnowledgeNode[] = partialOutput.output.sections.map((section) => ({
+        id: section.id,
+        kind: "source-root",
+        title: section.title,
+        path: section.title,
+        root: partialOutput.output.stackDecisions.find((decision) => decision.sourceId === section.sourceId)?.name ?? "本批次",
+      }));
+      targetedRequest.vaultIndex = [
+        ...(targetedRequest.vaultIndex ?? []),
+        ...earlierSectionNodes.filter((section) => !targetedRequest.vaultIndex?.some((node) => node.id === section.id)),
+      ];
+      targetedRequest.constraints = [
+        ...targetedRequest.constraints,
+        "vaultIndex 中 kind=source-root 的节点是本批次首轮已完成的知识分段，只能用于判断本批次笔记之间的关系；不能作为目录父节点或既有笔记合并目标。",
+      ];
+      const targetedAttempt = usages.push(undefined) - 1;
+      const targetedResponse = await callExternalReviewSkill(targetedRequest, config);
+      usages[targetedAttempt] = targetedResponse.usage;
+      const targetedParsed = parseReviewModelResponse(
+        targetedResponse,
+        omittedSources,
+        getReviewAnalysisValidationOptions(targetedRequest),
+      );
+
+      if (targetedParsed.ok) {
+        const mergedCandidate = mergeReviewAnalysisPlans(partialOutput.output, targetedParsed.output);
+        const mergedRawOutput = JSON.stringify(mergedCandidate);
+        const mergedParsed = parseReviewAnalysisPlan(mergedRawOutput, sources, parseOptions);
+        if (mergedParsed.ok) {
+          return {
+            output: mergedParsed.output,
+            rawOutput: mergedRawOutput,
+            usages,
+            retried: true,
+            request,
+          };
+        }
+      }
+    }
+  }
 
   const syntaxFailure = isJsonSyntaxValidationFailure(firstParsed.errors);
   const repairRequest = createReviewAnalysisRequest(sources, request.vaultContext, {
@@ -634,24 +835,11 @@ async function callExternalReviewSkillUntilValid(
   const repairedResponse = await callExternalReviewSkill(repairRequest, repairConfig);
   usages[repairAttempt] = repairedResponse.usage;
   const repairedRawOutput = repairedResponse.output;
-  const repairedParsed = parseReviewModelResponse(repairedResponse, sources, {
-    noteDivision: repairRequest.reviewSettings?.noteDivision,
-    enforceStackHints: true,
-    externalReferenceTitles: [
-      ...(repairRequest.vaultContext?.notes.map((note) => note.title) ?? []),
-      ...(repairRequest.vaultContext?.roots.map((root) => root.name) ?? []),
-    ],
-    knownRootNames: repairRequest.vaultContext?.roots.map((root) => root.name) ?? [],
-    taxonomyCandidates: repairRequest.taxonomyCandidates ?? [],
-    vaultIndex: repairRequest.vaultIndex ?? [],
-    allowLegacyPathCompatibility: true,
-    allowedPdfImageEvidence: repairRequest.pdfEvidenceImages?.map(({ sourceId, page, assetId, kind }) => ({
-      sourceId,
-      page,
-      assetId,
-      kind,
-    })) ?? [],
-  });
+  const repairedParsed = parseReviewModelResponse(
+    repairedResponse,
+    sources,
+    getReviewAnalysisValidationOptions(repairRequest),
+  );
 
   if (!repairedParsed.ok) {
     await reportReviewValidationFailure(repairConfig, repairRequest, repairedParsed.errors, repairedResponse, 2);
@@ -665,6 +853,103 @@ async function callExternalReviewSkillUntilValid(
     usages,
     retried: true,
     request: repairRequest,
+  };
+}
+
+function findSourcesWithoutSections(rawOutput: string, sources: IntakeSource[]) {
+  try {
+    const candidate = JSON.parse(rawOutput) as { sections?: unknown };
+    if (!Array.isArray(candidate.sections)) return [];
+    const coveredSourceIds = new Set(
+      candidate.sections.flatMap((section) =>
+        section && typeof section === "object" && "sourceId" in section && typeof section.sourceId === "string"
+          ? [section.sourceId]
+          : [],
+      ),
+    );
+    if (coveredSourceIds.size === 0) return [];
+    return sources.filter((source) => source.content.trim() && !coveredSourceIds.has(source.id));
+  } catch {
+    return [];
+  }
+}
+
+function filterReviewPlanToSources(
+  rawOutput: string,
+  sources: IntakeSource[],
+  vaultIndex: VaultKnowledgeNode[],
+) {
+  const candidate = JSON.parse(rawOutput) as Record<string, unknown>;
+  const sourceIds = new Set(sources.map((source) => source.id));
+  const keepBySource = (field: string) => Array.isArray(candidate[field])
+    ? (candidate[field] as Array<Record<string, unknown>>).filter((item) => sourceIds.has(String(item?.sourceId ?? "")))
+    : [];
+  const sections = keepBySource("sections");
+  const sectionIds = new Set(sections.map((section) => String(section.id ?? "")));
+  const vaultNoteIds = new Set(vaultIndex.filter((node) => node.kind === "note").map((node) => node.id));
+  const relations = Array.isArray(candidate.relations) ? candidate.relations as Array<Record<string, unknown>> : [];
+
+  return {
+    ...candidate,
+    stackDecisions: keepBySource("stackDecisions"),
+    pageCoverage: keepBySource("pageCoverage"),
+    sections: sections.map((section) => ({
+      ...section,
+      parentId: section.parentId == null || sectionIds.has(String(section.parentId))
+        ? section.parentId ?? null
+        : null,
+    })),
+    imageExclusions: keepBySource("imageExclusions"),
+    corrections: keepBySource("corrections"),
+    relations: relations.filter((relation) => {
+      const sourceNodeId = String(relation.sourceNodeId ?? "");
+      const targetNodeId = String(relation.targetNodeId ?? "");
+      return (sectionIds.has(sourceNodeId) || vaultNoteIds.has(sourceNodeId)) &&
+        (sectionIds.has(targetNodeId) || vaultNoteIds.has(targetNodeId));
+    }),
+  };
+}
+
+function mergeReviewAnalysisPlans(first: ReviewAnalysisPlan, supplement: ReviewAnalysisPlan): ReviewAnalysisPlan {
+  const mergeBy = <T,>(left: T[] | undefined, right: T[] | undefined, key: (item: T) => string) => {
+    const merged = new Map<string, T>();
+    for (const item of [...(left ?? []), ...(right ?? [])]) merged.set(key(item), item);
+    return [...merged.values()];
+  };
+  return {
+    protocolVersion: first.protocolVersion,
+    stackDecisions: mergeBy(first.stackDecisions, supplement.stackDecisions, (item) => item.sourceId),
+    ...(first.pageCoverage || supplement.pageCoverage
+      ? { pageCoverage: mergeBy(first.pageCoverage, supplement.pageCoverage, (item) => `${item.sourceId}:${item.page}`) }
+      : {}),
+    ...(first.imageExclusions || supplement.imageExclusions
+      ? { imageExclusions: mergeBy(first.imageExclusions, supplement.imageExclusions, (item) => `${item.sourceId}:${item.assetId}`) }
+      : {}),
+    sections: mergeBy(first.sections, supplement.sections, (item) => item.id),
+    relations: mergeBy(first.relations, supplement.relations, (item) => `${item.type}:${item.sourceNodeId}:${item.targetNodeId}`),
+    corrections: mergeBy(first.corrections, supplement.corrections, (item) => `${item.sourceId}:${item.original}:${item.fixed}`),
+    uncertain: [...new Set([...first.uncertain, ...supplement.uncertain])],
+  };
+}
+
+function getReviewAnalysisValidationOptions(request: ReviewAnalysisRequest) {
+  return {
+    noteDivision: request.reviewSettings?.noteDivision,
+    enforceStackHints: true,
+    externalReferenceTitles: [
+      ...(request.vaultContext?.notes.map((note) => note.title) ?? []),
+      ...(request.vaultContext?.roots.map((root) => root.name) ?? []),
+    ],
+    knownRootNames: request.vaultContext?.roots.map((root) => root.name) ?? [],
+    taxonomyCandidates: request.taxonomyCandidates ?? [],
+    vaultIndex: request.vaultIndex ?? [],
+    allowLegacyPathCompatibility: true,
+    allowedPdfImageEvidence: request.pdfEvidenceImages?.map(({ sourceId, page, assetId, kind }) => ({
+      sourceId,
+      page,
+      assetId,
+      kind,
+    })) ?? [],
   };
 }
 

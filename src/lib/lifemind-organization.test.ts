@@ -96,6 +96,220 @@ describe("source organization parity", () => {
     expect(batch.notes[0]).toMatchObject({ title: "2.4 标签策略", path: "Transformer / 02-数据处理" });
   });
 
+  it("continues the selected unnumbered Vault directory without wrapping it again", () => {
+    const s = {
+      ...source(),
+      title: "Java语法：",
+      stackHint: "Java",
+      content: "Java语法：\n遍历字符串：\n1.下标循环\n2.foreach\n3.chars() 流式遍历",
+    };
+    const context = existingContext("Java语法");
+    context.roots[0] = { ...context.roots[0], name: "Java", paths: ["Java", "Java/Java语法"] };
+    context.notes[0] = {
+      ...context.notes[0],
+      title: "1.8 foreach 循环遍历数组",
+      path: "Java/Java语法/1.8 foreach 循环遍历数组.md",
+      root: "Java",
+    };
+    const directory = buildVaultKnowledgeIndex(context).find((node) => node.path === "Java/Java语法");
+    if (!directory) throw new Error("missing test directory");
+    const next = {
+      ...section(),
+      title: "Java字符串遍历的三种方式",
+      placement: { mode: "new-child" as const, parentNodeId: directory.id, branchName: "字符串遍历", targetNodeId: null },
+    };
+    const p = plan([s], [next]);
+    p.stackDecisions[0].name = "Java";
+
+    const batch = createReviewBatchFromAnalysisPlan([s], p, { vaultContext: context });
+
+    expect(batch.notes[0].path).toBe("Java / Java语法 / 01-字符串遍历");
+    expect(buildVaultWriteFiles(batch)[0].path).toBe(`Java/Java语法/01-字符串遍历/${batch.notes[0].title}.md`);
+  });
+
+  it("groups sibling branches sharing a colon topic into one folder without an overview note", () => {
+    const titles = [
+      "GTK+即时通讯系统：环境准备",
+      "GTK+即时通讯系统：通信协议",
+      "GTK+即时通讯系统：SHA-256",
+      "GTK+即时通讯系统：服务器端",
+      "GTK+即时通讯系统：GTK+3客户端",
+      "GTK+即时通讯系统：Makefile",
+      "GTK+即时通讯系统：文件传输",
+    ];
+    const s: IntakeSource = {
+      id: "gtk",
+      type: "text",
+      title: "基于GTK+的即时通讯系统设计",
+      stackHint: "Liunx",
+      content: `${titles.join("\n")}\n${"补充正文。".repeat(600)}`,
+    };
+    const sections = titles.map((title, index) => ({
+      ...section(`gtk-${index}`, "gtk"),
+      title,
+      body: `${title} 的正文。`,
+      evidence: [title],
+    }));
+    const p = plan([s], sections);
+    p.stackDecisions[0].name = "Liunx";
+
+    const batch = createReviewBatchFromAnalysisPlan([s], p);
+
+    expect(batch.notes).toHaveLength(titles.length);
+    expect(new Set(batch.notes.map((note) => note.path))).toEqual(new Set(["Liunx / 01-GTK+即时通讯系统"]));
+  });
+
+  it("keeps a colon-headed parent and its branches in one topic folder", () => {
+    const parentTitle = "GTK+即时通讯系统：环境准备与整体结构";
+    const childTitles = ["通信协议 protocol.h：帧格式", "SHA-256 自包含实现：接口", "server.c：消息转发"];
+    const s: IntakeSource = {
+      id: "gtk",
+      type: "text",
+      title: "基于GTK+的即时通讯系统设计",
+      stackHint: "Liunx",
+      content: `${parentTitle}\n${childTitles.join("\n")}\n${"补充正文。".repeat(900)}`,
+    };
+    const parent = {
+      ...section("gtk-parent", "gtk"),
+      title: parentTitle,
+      role: "总览",
+      grain: "大颗粒度" as const,
+      placement: { mode: "new-root" as const, parentNodeId: null, branchName: "GTK+即时通讯系统", targetNodeId: null },
+      body: `${parentTitle} 的独立正文。${"环境准备与整体结构说明。".repeat(40)}`,
+      evidence: [parentTitle],
+    };
+    const children = childTitles.map((title, index) => ({
+      ...section(`gtk-child-${index}`, "gtk"),
+      title,
+      parentId: "gtk-parent",
+      body: `${title} 的正文。`,
+      evidence: [title],
+    }));
+    const p = plan([s], [parent, ...children]);
+    p.stackDecisions[0].name = "Liunx";
+
+    const batch = createReviewBatchFromAnalysisPlan([s], p);
+
+    expect(new Set(batch.notes.map((note) => note.path))).toEqual(new Set(["Liunx / 01-GTK+即时通讯系统"]));
+  });
+
+  it("keeps parent and branches together when children carry the parent title as branchName", () => {
+    const parentTitle = "GTK+即时通讯系统：环境准备与整体结构";
+    const childTitles = ["通信协议 protocol.h：帧格式", "SHA-256 自包含实现：接口", "server.c：消息转发"];
+    const s: IntakeSource = {
+      id: "gtk",
+      type: "text",
+      title: "基于GTK+的即时通讯系统设计",
+      stackHint: "Liunx",
+      content: `${parentTitle}\n${childTitles.join("\n")}\n${"补充正文。".repeat(900)}`,
+    };
+    const parent = {
+      ...section("gtk-parent", "gtk"),
+      title: parentTitle,
+      role: "总览",
+      grain: "大颗粒度" as const,
+      body: `${parentTitle} 的独立正文。${"环境准备与整体结构说明。".repeat(40)}`,
+      evidence: [parentTitle],
+    };
+    const children = childTitles.map((title, index) => ({
+      ...section(`gtk-child-${index}`, "gtk"),
+      title,
+      parentId: "gtk-parent",
+      placement: { mode: "new-root" as const, parentNodeId: null, branchName: parentTitle, targetNodeId: null },
+      body: `${title} 的正文。`,
+      evidence: [title],
+    }));
+    const p = plan([s], [parent, ...children]);
+    p.stackDecisions[0].name = "Liunx";
+
+    const batch = createReviewBatchFromAnalysisPlan([s], p);
+
+    expect(new Set(batch.notes.map((note) => note.path))).toEqual(new Set(["Liunx / 01-GTK+即时通讯系统"]));
+  });
+
+  it("merges folder anchors and colon labels that differ only by punctuation", () => {
+    const overviewTitle = "GTK+ 即时通讯系统：组成与开发环境准备";
+    const childTitles = ["通信协议 protocol.h：帧格式", "服务器端 server.c：并发模型"];
+    const s: IntakeSource = {
+      id: "gtk",
+      type: "text",
+      title: "基于GTK+的即时通讯系统设计",
+      stackHint: "Liunx",
+      content: `${overviewTitle}\n${childTitles.join("\n")}\n${"补充正文。".repeat(900)}`,
+    };
+    const topic = {
+      ...section("gtk-topic", "gtk"),
+      title: "GTK即时通讯系统",
+      role: "总览",
+      grain: "大颗粒度" as const,
+      body: "本批次涵盖 GTK即时通讯系统 的组成与开发环境准备和 SHA-256 实现。",
+      evidence: ["基于GTK+的即时通讯系统设计"],
+    };
+    const overview = {
+      ...section("gtk-overview", "gtk"),
+      title: overviewTitle,
+      parentId: "gtk-topic",
+      role: "总览",
+      grain: "大颗粒度" as const,
+      body: `${overviewTitle} 的独立正文。${"环境准备与整体结构说明。".repeat(40)}`,
+      evidence: [overviewTitle],
+    };
+    const sha = {
+      ...section("gtk-sha", "gtk"),
+      title: "GTK+即时通讯系统：SHA-256 自包含实现",
+      parentId: "gtk-topic",
+      body: "SHA-256 自包含实现的正文。",
+      evidence: ["SHA-256"],
+    };
+    const children = childTitles.map((title, index) => ({
+      ...section(`gtk-child-${index}`, "gtk"),
+      title,
+      parentId: "gtk-overview",
+      body: `${title} 的正文。`,
+      evidence: [title],
+    }));
+    const p = plan([s], [topic, overview, sha, ...children]);
+    p.stackDecisions[0].name = "Liunx";
+
+    const batch = createReviewBatchFromAnalysisPlan([s], p);
+
+    expect(new Set(batch.notes.map((note) => note.id))).toEqual(new Set(["gtk-overview", "gtk-sha", ...children.map((child) => child.id)]));
+    expect(new Set(batch.notes.map((note) => note.path))).toEqual(new Set(["Liunx / 01-GTK即时通讯系统"]));
+  });
+
+  it("keeps a folder anchor when a batch-only overview is dropped", () => {
+    const titles = ["foreach 遍历", "println 输出", "冒泡排序"];
+    const s: IntakeSource = {
+      id: "java",
+      type: "text",
+      title: "Java 语法记录",
+      stackHint: "Java",
+      content: `Java 语法记录\n${titles.join("\n")}`,
+    };
+    const overview = {
+      ...section("java-overview", "java"),
+      title: "Java 语法要点",
+      role: "总览",
+      grain: "大颗粒度" as const,
+      body: "本批次涵盖 foreach 遍历、println 输出和冒泡排序。",
+      evidence: ["Java 语法记录"],
+    };
+    const children = titles.map((title, index) => ({
+      ...section(`java-${index}`, "java"),
+      title,
+      parentId: "java-overview",
+      body: `${title} 的正文。`,
+      evidence: [title],
+    }));
+    const p = plan([s], [overview, ...children]);
+    p.stackDecisions[0].name = "Java";
+
+    const batch = createReviewBatchFromAnalysisPlan([s], p);
+
+    expect(batch.notes.map((note) => note.id)).toEqual(children.map((child) => child.id));
+    expect(new Set(batch.notes.map((note) => note.path))).toEqual(new Set(["Java / 01-Java 语法要点"]));
+  });
+
   it("continues matching legacy topics and allocates folders after existing ones", () => {
     const s = source();
     const context = existingContext("数据处理");
@@ -269,5 +483,61 @@ describe("source organization parity", () => {
     const batch = createReviewBatchFromAnalysisPlan([s], p, { vaultContext: context });
     expect(batch.moves).toEqual([]);
     expect(buildVaultWriteFiles(batch).filter((file) => file.path === target.path)).toHaveLength(1);
+  });
+
+  it("numbers new nested PDF branch folders in note order beneath the numbered batch topic", () => {
+    const s: IntakeSource = {
+      ...source("pdf"),
+      title: "SQL语句及用法速查",
+      stackHint: "SQL",
+      pdfEvidence: {
+        pages: [1, 2, 3, 4].map((page) => ({
+          page, imageWidth: 0, imageHeight: 0, imageReviewRequired: false, evidence: [],
+        })),
+      },
+    };
+    const sections = [
+      {
+        ...section("sql-overview"),
+        title: "SQL 语句及用法速查总览",
+        grain: "大颗粒度" as const,
+        body: "本材料围绕 SQL Server 实验场景组织独立的数据定义、查询、更新和数据库编程知识。".repeat(12),
+        placement: { mode: "new-root" as const, parentNodeId: null, branchName: "SQL语句及用法速查", targetNodeId: null },
+      },
+      ...[
+        ["sql-select", "SELECT 基础查询", "SELECT基础查询"],
+        ["sql-where", "WHERE 条件查询", "WHERE条件查询"],
+        ["sql-join", "连接查询 JOIN", "连接查询JOIN"],
+      ].map(([id, title, branchName]) => ({
+        ...section(id),
+        title,
+        parentId: "sql-overview",
+        placement: { mode: "new-root" as const, parentNodeId: null, branchName, targetNodeId: null },
+      })),
+    ];
+    const p = plan([s], sections);
+    p.stackDecisions[0].name = "SQL";
+    p.pageCoverage = sections.map((item, index) => ({
+      sourceId: s.id,
+      page: index + 1,
+      status: "covered",
+      sectionIds: [item.id],
+      evidenceIds: [],
+      summary: `第 ${index + 1} 页已审理。`,
+    }));
+
+    const batch = createReviewBatchFromAnalysisPlan([s], p);
+    const pathsById = Object.fromEntries(batch.notes.map((note) => [note.id, note.path]));
+
+    expect(pathsById).toEqual({
+      "sql-overview": "SQL / 01-SQL 语句及用法速查总览 / 01-SQL语句及用法速查",
+      "sql-select": "SQL / 01-SQL 语句及用法速查总览 / 02-SELECT基础查询",
+      "sql-where": "SQL / 01-SQL 语句及用法速查总览 / 03-WHERE条件查询",
+      "sql-join": "SQL / 01-SQL 语句及用法速查总览 / 04-连接查询JOIN",
+    });
+    const selectTitle = batch.notes.find((note) => note.id === "sql-select")?.title;
+    expect(buildVaultWriteFiles(batch).find((file) => file.noteId === "sql-select")?.path).toBe(
+      `SQL/01-SQL语句及用法速查总览/02-SELECT基础查询/${selectTitle}.md`,
+    );
   });
 });

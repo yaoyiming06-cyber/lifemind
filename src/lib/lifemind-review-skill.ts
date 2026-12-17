@@ -116,10 +116,17 @@ export type ReviewAnalysisPlan = {
   protocolVersion: typeof REVIEW_ANALYSIS_PROTOCOL_VERSION;
   stackDecisions: ReviewAnalysisStackDecision[];
   pageCoverage?: ReviewAnalysisPageCoverage[];
+  imageExclusions?: ReviewAnalysisImageExclusion[];
   sections: ReviewAnalysisSection[];
   relations: ReviewAnalysisRelation[];
   corrections: Correction[];
   uncertain: string[];
+};
+
+export type ReviewAnalysisImageExclusion = {
+  sourceId: string;
+  assetId: string;
+  reason: string;
 };
 
 export type VaultKnowledgeRoot = {
@@ -164,6 +171,7 @@ export type SourceOrganizationSignal = {
   knowledgeRole?: string;
   leaf?: string;
   explicitHierarchy?: string[];
+  targetFolderHint?: string;
   evidence: string[];
 };
 
@@ -317,6 +325,7 @@ export function buildReviewSkillSystemPrompt(preferences?: ReviewGenerationPrefe
     "每个 sections 项必须返回 formulas 和 imagePlacements 数组；公式只能返回确认过的 LaTeX，正文用 {{formula:<id>}} 作为锚点。imagePlacements 只能引用 pdfPageManifest.embeddedImages 中且 embeddedImagesSent 包含的嵌入图片 assetId；页面渲染图仅供视觉审理，绝不能插入笔记。",
     "所有来源都可以返回 formulas，包括粘贴文本、Markdown、网页和代码材料；非 PDF 公式的 sourcePage 和 evidenceId 必须为 null，imagePlacements 必须为空。PDF 公式的 sourcePage 必须为真实来源页码。每个公式必须在所属 sections[].body 中恰好出现一次 {{formula:<id>}}，不能只在 formulas[].anchor 中填写锚点。",
     "每个 PDF 页面必须在 pageCoverage 中恰好出现一次；即使页面没有可确认知识，也要返回 uncertain 或 unreadable，并说明原因。imagePagesOmitted 代表本轮没有发送图像的页面，不得声称已经视觉复核。",
+    "每张 embeddedImagesSent 图片都必须在相关 sections[].imagePlacements 中安排插入，或在顶层 imageExclusions 中返回 sourceId、assetId 和具体排除原因。知识图表、波形、结构图、例题配图默认完整保留；仅装饰图或重复且无新增信息的图可排除，不能因为正文已概述或篇幅限制而漏图。非 PDF 或无排除项时 imageExclusions 返回 []。",
     "若 sources[].pdfQuality.qualityStatus 为 warning，允许审理但必须保留风险提示；为 partial 时只对可确认片段生成 sections，困难片段放入 uncertain；为 blocked 时，只有页面图像明确支持的片段才能生成确定知识，其余必须放入 uncertain。pdfQuality.requiresManualReview 为 true 时，关键公式、标题、定义和关系必须人工复核后才能作为确定知识使用。",
     "若请求包含 vaultContext，它代表用户已确认写入 Obsidian 的既有知识结构；优先复用 vaultContext 中的技术栈、目录、导览页和相关笔记标题。",
     "vaultContext.relations 是从既有 Obsidian 双链、目录和元数据中抽取的关系边；审理新材料时应优先沿用这些边附近的结构。",
@@ -330,6 +339,7 @@ export function buildReviewSkillSystemPrompt(preferences?: ReviewGenerationPrefe
     "所有放置决策必须经过统一语义归类判断：先理解技术栈、知识角色和主题范围，再从 vaultIndex 选择节点或决定在正确父节点下新建分支。",
     "每个 sources[].id 必须对应一个 stackDecisions 项。stackDecisions[].name 是该来源的技术栈根目录。",
     "用户填写的 stackHint 是根目录约束，不是可被模型替换的建议；只要该来源填写了 stackHint，stackDecisions[].name 必须等于其第一段技术栈名称，不能改成 AI 或其他相似分类。",
+    "若来源包含 targetFolderHint，这是用户明确指定的目标文件夹；本地会强制将该来源新笔记写入此目录，不要把它解释成知识正文或另建同名总结笔记。",
     "如果用户没有填写 stackHint，必须根据来源标题、首段和正文主题判断技术栈根目录；不能使用默认类别、最近目录或与正文无关的根目录。",
     "路径决策顺序：1) 识别技术栈根目录；2) 识别本材料的知识角色，如总览、基本概念、术语、应用步骤、代码、对比、问题排查；3) 判断 taxonomyCandidates 的最后一级目录是否与该知识角色或主题一致；4) 若不一致，在同一根目录下创建更合适的同级分支。",
     "如果原文明确表达了组织意图，例如“新建中颗粒度：X”“小颗粒度：Y”“X术语”“应用步骤”“具体代码”“A->B->C”，必须把它当成用户意图参与语义判断，但仍由你决定最终目录。",
@@ -409,7 +419,7 @@ export function createReviewAnalysisRequest(
   );
   const pdfEvidenceImages = [
     ...pageImageCandidates,
-    ...embeddedImageCandidates.slice(0, 8),
+    ...embeddedImageCandidates,
   ];
   const pdfPageManifest = sources.flatMap((source) => {
     if (source.type !== "pdf" || !source.pdfEvidence?.pages.length) return [];
@@ -486,6 +496,7 @@ export function createReviewAnalysisRequest(
       "没有 stackHint 时也不能凭默认类别归类；根目录必须有来源标题、首段或正文主题依据。",
     "每个 sources[].id 必须有一个 stackDecisions 项；无法判断的内容放 uncertain，但不能用 AI 等无关类别替换明确技术栈。",
     "PDF 的 evidenceIds/evidenceId 必须精确引用对应页 sources[].pdfEvidence.pages[].evidence[].id；页面图像只有在 imagePagesSent 标记已发送时才能作为页面视觉证据。imagePlacements 只能使用 embeddedImagesSent 中本轮实际发送的 PDF 内嵌图片 assetId，不能使用整页渲染图 assetId。",
+      "逐张核对 embeddedImagesSent：知识图片必须插入相关笔记，不能静默省略；仅装饰或重复且无新增信息的图可以在顶层 imageExclusions 中写明 sourceId、assetId、具体 reason。不能同时插入和排除同一图片。",
       "sourceOrganizationSignals 是用户组织意图信号，不是最终路径；PDF 页面内容不会被本地提取为目录/颗粒度信号；taxonomyCandidates 是候选集合，不是强制路径。",
       "sourceStructure 是本地从原文提取的结构信号",
       "sourceStructure 不是模型生成内容；一级结构优先作为分段边界，原文代码必须出现在相关 sections[].body 中。",
@@ -633,8 +644,12 @@ export function extractSourceOrganizationSignals(
   return sources.flatMap((source) => {
     const searchable = buildLocalOrganizationSearchable(source);
     const inferredRoot = inferOrganizationRoot(source, context, searchable);
-    const explicitHierarchy = readExplicitHierarchy(searchable, "");
-    const root = explicitHierarchy[0] ?? inferredRoot;
+    const targetFolderHint = source.targetFolderHint?.trim();
+    const targetFolderSegments = targetFolderHint?.split(/[\\/]/u).map((segment) => segment.trim()).filter(Boolean) ?? [];
+    const explicitHierarchy = targetFolderSegments.length >= 2
+      ? targetFolderSegments
+      : readExplicitHierarchy(searchable, "");
+    const root = targetFolderSegments[0] ?? explicitHierarchy[0] ?? inferredRoot;
     const role =
       readFirstDirectiveValue(searchable, ["新建中颗粒度", "中颗粒度", "中等颗粒度", "中层", "二级目录", "目录", "文件夹"]) ||
       inferKnowledgeRoleFromTitle(source.title, root);
@@ -655,6 +670,7 @@ export function extractSourceOrganizationSignals(
         ...(role ? { knowledgeRole: role } : {}),
         ...(leaf ? { leaf } : {}),
         ...(explicitHierarchy.length > 0 ? { explicitHierarchy } : {}),
+        ...(targetFolderHint ? { targetFolderHint } : {}),
         evidence,
       },
     ];
@@ -1170,6 +1186,7 @@ export function validateReviewAnalysisPlan(
     errors,
   );
   const uncertain = validateUncertain(readRequiredArray(candidate, "uncertain", errors), errors);
+  const imageExclusions = validatePdfImageCoverage(candidate.imageExclusions, normalizedSections, sources, options, errors);
 
   validateAnalysisStructure(stackDecisions, normalizedSections, relations, sources, errors, options, pageCoverage);
   validateAnalysisGranularityPolicy(normalizedSections, sources, errors, options.noteDivision);
@@ -1183,6 +1200,7 @@ export function validateReviewAnalysisPlan(
       protocolVersion: REVIEW_ANALYSIS_PROTOCOL_VERSION,
       stackDecisions,
       ...(pageCoverage ? { pageCoverage } : {}),
+      ...(imageExclusions.length > 0 ? { imageExclusions } : {}),
       sections: normalizedSections,
       relations,
       corrections,
@@ -1190,6 +1208,52 @@ export function validateReviewAnalysisPlan(
     },
     errors: [],
   };
+}
+
+function validatePdfImageCoverage(
+  value: unknown,
+  sections: ReviewAnalysisSection[],
+  sources: IntakeSource[],
+  options: ReviewAnalysisValidationOptions,
+  errors: ReviewSkillValidationError[],
+): ReviewAnalysisImageExclusion[] {
+  const sentImages = (options.allowedPdfImageEvidence ?? []).filter((image) => image.kind === "embedded");
+  const keyFor = (sourceId: string, assetId: string) => JSON.stringify([sourceId, assetId]);
+  const sentKeys = new Set(sentImages.map((image) => keyFor(image.sourceId, image.assetId)));
+  const placedKeys = new Set(sections.flatMap((section) => section.imagePlacements.map((image) => keyFor(section.sourceId, image.assetId))));
+  const excludedKeys = new Set<string>();
+  const exclusions: ReviewAnalysisImageExclusion[] = [];
+  if (value !== undefined && !Array.isArray(value)) {
+    errors.push({ path: "$.imageExclusions", message: "imageExclusions 必须是数组。" });
+  }
+  for (const [index, item] of (Array.isArray(value) ? value : []).entries()) {
+    const path = `$.imageExclusions[${index}]`;
+    if (!isRecord(item)) {
+      errors.push({ path, message: "图片排除项必须是对象。" });
+      continue;
+    }
+    const sourceId = readRequiredString(item, "sourceId", `${path}.sourceId`, errors);
+    const assetId = readRequiredString(item, "assetId", `${path}.assetId`, errors);
+    const reason = readRequiredString(item, "reason", `${path}.reason`, errors);
+    const key = keyFor(sourceId, assetId);
+    if (!sentKeys.has(key) || !sources.some((source) => source.id === sourceId && source.type === "pdf" && source.pdfEvidence?.images?.some((image) => image.assetId === assetId))) {
+      errors.push({ path, message: "图片排除项必须引用该来源本轮已发送的 PDF 内嵌图片。" });
+    }
+    if (excludedKeys.has(key) || placedKeys.has(key)) {
+      errors.push({ path, message: "同一图片不能重复排除，或同时插入和排除。" });
+    }
+    if (sourceId && assetId && reason) {
+      excludedKeys.add(key);
+      exclusions.push({ sourceId, assetId, reason });
+    }
+  }
+  for (const image of sentImages) {
+    const key = keyFor(image.sourceId, image.assetId);
+    if (!placedKeys.has(key) && !excludedKeys.has(key)) {
+      errors.push({ path: "$.imageExclusions", message: `第 ${image.page} 页图片“${image.assetId}”缺少插入位置；如为装饰或重复图片，必须在 imageExclusions 中说明排除原因。` });
+    }
+  }
+  return exclusions;
 }
 
 function normalizeBatchLocalPlacements(
